@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 from abc import abstractmethod
 from pathlib import Path
 from typing import cast
@@ -17,6 +18,9 @@ from mlia.core.mixins import ParameterResolverMixin
 from mlia.core.output_postprocessing import postprocess_standardized_output
 from mlia.core.settings import ApplicationSettings
 from mlia.core.workflow import DefaultWorkflowExecutor, WorkflowExecutor
+from mlia.utils.logging import log_progress_action, progress_heartbeat
+
+logger = logging.getLogger(__name__)
 
 
 class InferenceAdvisor(NamedEntity):
@@ -34,9 +38,11 @@ class InferenceAdvisor(NamedEntity):
         output = executor.run()
         if output is None:
             return None
-        return postprocess_standardized_output(
-            output, settings or ApplicationSettings()
-        )
+        log_progress_action(logger, "Processing results...")
+        with progress_heartbeat(logger, "Processing results"):
+            return postprocess_standardized_output(
+                output, settings or ApplicationSettings()
+            )
 
 
 class DefaultInferenceAdvisor(InferenceAdvisor, ParameterResolverMixin):

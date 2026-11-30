@@ -78,6 +78,17 @@ class _FigureBreakdown:
     qualifiers_key: str
     qualifiers: dict[str, Any]
     metrics: tuple[schema.Metric, ...]
+    metrics_by_identity: dict[MetricIdentity, schema.Metric] = field(
+        init=False, compare=False, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        """Index corresponding metrics once for repeated aggregation searches."""
+        object.__setattr__(
+            self,
+            "metrics_by_identity",
+            {_metric_identity(metric): metric for metric in self.metrics},
+        )
 
 
 FigureSet = tuple[_FigureBreakdown, ...]
@@ -400,10 +411,7 @@ def _aggregate_figure_sets(figure_sets: list[FigureSet]) -> FigureSet | None:
     aggregated_breakdowns: list[_FigureBreakdown] = []
     for qualifiers_key in sorted(common_breakdown_keys):
         figures = [breakdown_map[qualifiers_key] for breakdown_map in breakdown_maps]
-        metric_maps = [
-            {_metric_identity(metric): metric for metric in figure.metrics}
-            for figure in figures
-        ]
+        metric_maps = [figure.metrics_by_identity for figure in figures]
         common_metric_ids = set(metric_maps[0])
         for metric_map in metric_maps[1:]:
             common_metric_ids.intersection_update(metric_map)
@@ -440,37 +448,11 @@ def _breakdowns_by_entity(
     return grouped
 
 
-def _inclusive_descendants(graph: EntityGraph) -> dict[str, EntitySet]:
-    """Return each entity and every descendant reachable from it."""
-    descendants: dict[str, EntitySet] = {}
-    for entity_id in reversed(graph.topological_order):
-        descendants[entity_id] = frozenset(
-            {entity_id}
-            | {
-                descendant_id
-                for child_id in graph.children[entity_id]
-                for descendant_id in descendants[child_id]
-            }
-        )
-    return descendants
-
-
 def _scope_units(
     entity_id: str, structural_leaf_sets: dict[str, EntitySet]
 ) -> EntitySet:
     """Return the complete terminal structural coverage of one graph node."""
     return structural_leaf_sets[entity_id]
-
-
-def _units_related(
-    left_id: str,
-    right_id: str,
-    inclusive_descendants: dict[str, EntitySet],
-) -> bool:
-    """Return whether two graph branches intersect through explicit entities."""
-    return bool(
-        inclusive_descendants[left_id].intersection(inclusive_descendants[right_id])
-    )
 
 
 def _origin_units(
@@ -533,19 +515,18 @@ def _extra_is_contested(
     extra_id: str,
     entities_by_id: dict[str, schema.Entity],
     inclusive_ancestors: dict[str, EntitySet],
-    inclusive_descendants: dict[str, EntitySet],
 ) -> bool:
-    """Return whether a target competitor intersects an extra origin branch."""
+    """Check competitors among ancestors of an extra terminal leaf only."""
     target = entities_by_id[target_id]
     target_ancestors = inclusive_ancestors[target_id]
     return any(
         other_id != target_id
         and (
-            other.kind == target.kind
-            or bool(target_ancestors.intersection(inclusive_ancestors[other_id]))
+            entities_by_id[other_id].kind == target.kind
+            or not target_ancestors.isdisjoint(inclusive_ancestors[other_id])
         )
-        and _units_related(other_id, extra_id, inclusive_descendants)
-        for other_id, other in entities_by_id.items()
+        # Extras are terminal leaves, so only their ancestors can cover them.
+        for other_id in inclusive_ancestors[extra_id]
     )
 
 
@@ -613,7 +594,6 @@ def _direct_authoritative_parent_resolutions(
     structural_leaf_sets: dict[str, EntitySet],
     origin_units: dict[str, EntitySet],
     inclusive_ancestors: dict[str, EntitySet],
-    inclusive_descendants: dict[str, EntitySet],
     shadowed_origin_ids: EntitySet,
 ) -> dict[str, _FrontierResolution]:
     """Resolve every declared direct authoritative parent as one complete frontier."""
@@ -659,7 +639,6 @@ def _direct_authoritative_parent_resolutions(
                     extra_id,
                     entities_by_id,
                     inclusive_ancestors,
-                    inclusive_descendants,
                 )
                 for extra_id in extras
             ):
@@ -753,7 +732,6 @@ def _eligible_contributors(
     structural_leaf_sets: dict[str, EntitySet],
     origin_units: dict[str, EntitySet],
     inclusive_ancestors: dict[str, EntitySet],
-    inclusive_descendants: dict[str, EntitySet],
     shadowed_origin_ids: frozenset[str],
     population: dict[
         AccountedKey,
@@ -781,16 +759,9 @@ def _eligible_contributors(
             coverage_cache.get(cache_key) if coverage_cache is not None else None
         )
         if cached_coverage is None:
-            covered = _covered_target_units(
-                record,
-                target_units,
-                origin_units,
-            )
-            extras = _record_extras(
-                record,
-                target_units,
-                origin_units,
-            )
+            represented_units = _record_origin_units(record, origin_units)
+            covered = target_units.intersection(represented_units)
+            extras = represented_units.difference(target_units)
             if coverage_cache is not None:
                 coverage_cache[cache_key] = covered, extras
         else:
@@ -811,7 +782,6 @@ def _eligible_contributors(
                     extra_id,
                     entities_by_id,
                     inclusive_ancestors,
-                    inclusive_descendants,
                 )
                 if contested_cache is not None:
                     contested_cache[contested_key] = extra_contested
@@ -851,25 +821,22 @@ def _eligible_contributors(
                 extras=existing_contributor.extras,
             )
 
-    contributors = list(eligible.values())
-    dominated: set[int] = set()
-    for index, contributor in enumerate(contributors):
-        for other_index, other in enumerate(contributors):
-            if index == other_index:
-                continue
-            if (
-                contributor.covered_units == other.covered_units
-                and contributor.extras == other.extras
-                and other.accounted.sealed
-                and contributor.accounted.origins < other.accounted.origins
-            ):
-                dominated.add(index)
-                break
+    sealed_origins: dict[tuple[EntitySet, EntitySet], list[EntitySet]] = {}
+    for contributor in eligible.values():
+        if contributor.accounted.sealed:
+            scope = (contributor.covered_units, contributor.extras)
+            sealed_origins.setdefault(scope, []).append(contributor.accounted.origins)
+
     return sorted(
         (
             contributor
-            for index, contributor in enumerate(contributors)
-            if index not in dominated
+            for contributor in eligible.values()
+            if not any(
+                contributor.accounted.origins < origins
+                for origins in sealed_origins.get(
+                    (contributor.covered_units, contributor.extras), ()
+                )
+            )
         ),
         key=_eligible_contributor_key,
     )
@@ -902,7 +869,10 @@ def _derivation_search_index(
         if priority == _PRIORITY_NO_EXTRAS
         else eligible
     )
-    if not candidates:
+    if not candidates or (
+        priority == _PRIORITY_WITH_EXTRAS
+        and not any(contributor.extras for contributor in candidates)
+    ):
         return None
 
     unit_ids = tuple(sorted(required))
@@ -1278,11 +1248,22 @@ def _atom_addition_is_exact(atoms: tuple[_DirectAtom, ...]) -> bool:
 def _direct_atom_derivations(
     search: _DerivationSearchIndex,
     priority: int,
+    *,
+    all_recipes: bool = False,
 ) -> list[_Derivation] | None:
-    """Resolve covers whose contributors exactly reconstruct from direct atoms."""
-    extra_masks: Iterable[int] = (
-        (0,) if priority == _PRIORITY_NO_EXTRAS else _minimum_extra_masks(search)
-    )
+    """Resolve covers whose contributors exactly reconstruct from direct atoms.
+
+    Recipe discovery needs every possible origin set, including nonminimal
+    extras. Consider all contributors together in that case, and use the shortcut
+    only when they force one complete origin set and one sealing state.
+    """
+    extra_masks: Iterable[int]
+    if priority == _PRIORITY_NO_EXTRAS:
+        extra_masks = (0,)
+    elif all_recipes:
+        extra_masks = ((1 << len(search.extra_ids)) - 1,)
+    else:
+        extra_masks = _minimum_extra_masks(search)
     completed: dict[tuple[AccountedKey, tuple[str, ...]], _Derivation] = {}
     for allowed_extra_mask in extra_masks:
         space = _direct_atom_space(search, allowed_extra_mask)
@@ -1291,6 +1272,22 @@ def _direct_atom_derivations(
         atom_mask = _forced_complete_atom_mask(space, search.required_mask)
         if atom_mask is None:
             return None
+        if all_recipes:
+            candidates = [
+                item
+                for item in search.contributors
+                if not item.extra_mask & ~allowed_extra_mask
+            ]
+            sealed_origins = 0
+            for item in candidates:
+                if item.contributor.accounted.sealed:
+                    sealed_origins |= item.origin_mask
+            all_origins = (1 << len(search.origin_ids)) - 1
+            if sealed_origins == all_origins and any(
+                not item.contributor.accounted.sealed for item in candidates
+            ):
+                # Mixed sealed/unsealed covers can produce distinct recipes.
+                return None
         record = _aggregate_atom_records(space.atoms, atom_mask)
         if record is None:
             return None
@@ -1322,9 +1319,21 @@ def _iter_derivations_at_priority_reference(
     enqueued = {_derivation_state_key(initial)}
     aggregation_cache: dict[tuple[str, str], tuple[FigureSet, str] | None] = {}
     yielded: set[tuple[AccountedKey, tuple[str, ...]]] = set()
+    extra_origin_masks = tuple(
+        item.origin_mask for item in search.contributors if item.extra_mask
+    )
 
     while states:
         state = states.pop()
+        if (
+            priority == _PRIORITY_WITH_EXTRAS
+            and not state.extra_mask
+            and not any(
+                not state.origin_mask & origins for origins in extra_origin_masks
+            )
+        ):
+            # No remaining disjoint contributor can supply the required extras.
+            continue
         if (
             state.covered_mask == search.required_mask
             and state.origin_mask & search.required_origin_mask
@@ -1443,7 +1452,13 @@ def _derivations_at_priority(
     priority: int,
     required_origin_ids: EntitySet = frozenset(),
 ) -> list[_Derivation]:
-    """Return all reference derivations needed for recipe discovery."""
+    """Return all recipes, collapsing equivalent covers only when proven safe."""
+    search = _derivation_search_index(eligible, required, priority, required_origin_ids)
+    if search is None:
+        return []
+    optimized = _direct_atom_derivations(search, priority, all_recipes=True)
+    if optimized is not None:
+        return sorted(optimized, key=lambda item: _accounted_key(item.accounted))
     return sorted(
         _iter_derivations_at_priority_reference(
             eligible,
@@ -1624,7 +1639,6 @@ def _target_resolution(
     structural_leaf_sets: dict[str, EntitySet],
     origin_units: dict[str, EntitySet],
     inclusive_ancestors: dict[str, EntitySet],
-    inclusive_descendants: dict[str, EntitySet],
     shadowed_origin_ids: frozenset[str],
     population: dict[
         tuple[str, tuple[str, ...], bool],
@@ -1650,7 +1664,6 @@ def _target_resolution(
         structural_leaf_sets,
         origin_units,
         inclusive_ancestors,
-        inclusive_descendants,
         shadowed_origin_ids,
         population,
     )
@@ -1665,7 +1678,6 @@ def _recipe_source_ids(
     origin_units: dict[str, EntitySet],
     entities_by_id: dict[str, schema.Entity],
     inclusive_ancestors: dict[str, EntitySet],
-    inclusive_descendants: dict[str, EntitySet],
     shadowed_origin_ids: EntitySet,
 ) -> list[str]:
     """Select recipe producers and expose sealed recipes to equal-scope peers."""
@@ -1699,7 +1711,6 @@ def _recipe_source_ids(
                 structural_leaf_sets,
                 origin_units,
                 inclusive_ancestors,
-                inclusive_descendants,
                 frozenset(shadowed_origin_ids),
                 population,
                 coverage_cache,
@@ -1815,7 +1826,6 @@ def _discover_provenance_recipes(
     structural_leaf_sets: dict[str, EntitySet],
     origin_units: dict[str, EntitySet],
     inclusive_ancestors: dict[str, EntitySet],
-    inclusive_descendants: dict[str, EntitySet],
     shadowed_origin_ids: frozenset[str],
 ) -> None:
     """Discover every origin-backed recipe before resolving any target."""
@@ -1853,7 +1863,6 @@ def _discover_provenance_recipes(
                 structural_leaf_sets,
                 origin_units,
                 inclusive_ancestors,
-                inclusive_descendants,
                 shadowed_origin_ids,
                 snapshot_population,
                 coverage_cache,
@@ -1960,7 +1969,6 @@ def _project_entity_breakdowns(result: schema.Result) -> schema.Result:
     frontier_kind_edges = _declared_frontier_kind_edges(result.entity_kinds)
     structural_leaf_sets = graph.structural_leaf_sets()
     inclusive_ancestors = graph.inclusive_ancestors()
-    inclusive_descendants = _inclusive_descendants(graph)
     authoritative_breakdowns = _deduplicate_breakdowns(result.breakdowns)
     authoritative_entity_ids = {
         breakdown.entity_id for breakdown in authoritative_breakdowns
@@ -1982,7 +1990,6 @@ def _project_entity_breakdowns(result: schema.Result) -> schema.Result:
         structural_leaf_sets,
         origin_units,
         inclusive_ancestors,
-        inclusive_descendants,
         shadowed_origin_ids,
     )
     conflicted_frontiers = {
@@ -2014,7 +2021,6 @@ def _project_entity_breakdowns(result: schema.Result) -> schema.Result:
         origin_units,
         entities_by_id,
         inclusive_ancestors,
-        inclusive_descendants,
         shadowed_origin_ids,
     )
     _discover_provenance_recipes(
@@ -2025,7 +2031,6 @@ def _project_entity_breakdowns(result: schema.Result) -> schema.Result:
         structural_leaf_sets,
         origin_units,
         inclusive_ancestors,
-        inclusive_descendants,
         shadowed_origin_ids,
     )
 
@@ -2050,7 +2055,6 @@ def _project_entity_breakdowns(result: schema.Result) -> schema.Result:
                 structural_leaf_sets,
                 origin_units,
                 inclusive_ancestors,
-                inclusive_descendants,
                 shadowed_origin_ids,
                 final_population,
                 frontier_requirements.origins,

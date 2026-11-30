@@ -543,3 +543,122 @@ def test_practical_rife_scale_supports_fractional_values_and_samples() -> None:
         assert len(target) == 1
         assert target[0].metrics[0].value == expected_total
         assert target[0].metrics[0].samples == 333
+
+
+def test_nested_modules_preserve_totals_across_equivalent_recipes() -> None:
+    """Nested module summaries must not enumerate every grouping of the same work."""
+    leaves = [f"leaf-{index:02}" for index in range(17)]
+    entities = [
+        schema.Entity(id=name, kind="source_operator", name=name)
+        for name in [*leaves, "extra"]
+    ]
+    breakdowns = []
+    for index, leaf in enumerate(leaves):
+        for suffix, children, value in (
+            ("exact", [leaf], 1),
+            ("residual", [leaf, "extra"], 2),
+        ):
+            name = f"chain-{index:02}-{suffix}"
+            entities.append(
+                schema.Entity(id=name, kind="chain", name=name, child_ids=children)
+            )
+            breakdowns.append(breakdown(name, value))
+    groups = [f"group-{index:02}" for index in range(0, 16, 2)]
+    entities.extend(
+        schema.Entity(
+            id=name, kind="nn_module", name=name, child_ids=leaves[index : index + 2]
+        )
+        for name, index in zip(groups, range(0, 16, 2))
+    )
+    entities.extend(
+        [
+            schema.Entity(id="inner", kind="nn_module", name="inner", child_ids=groups),
+            schema.Entity(
+                id="outer",
+                kind="nn_module",
+                name="outer",
+                child_ids=["inner", leaves[-1]],
+            ),
+            schema.Entity(
+                id="code", kind="code_stack", name="code", child_ids=[*leaves, "extra"]
+            ),
+        ]
+    )
+    source = projection_result(
+        entities,
+        breakdowns,
+        [
+            schema.EntityKind(id="chain", child_kinds=["source_operator"]),
+            schema.EntityKind(
+                id="nn_module",
+                parent_kinds=["nn_module"],
+                child_kinds=["nn_module", "source_operator"],
+            ),
+        ],
+    )
+
+    projected = project_entity_breakdowns(source)
+    values = _values(projected)
+    assert values["inner"] == 48
+    assert values["outer"] == 51
+    assert values["code"] == 51
+    assert projected.breakdowns[: len(breakdowns)] == breakdowns
+
+
+def test_nested_modules_do_not_double_count_broader_measurements() -> None:
+    """Nested summaries must count each original measurement once."""
+    leaves = [f"leaf-{index:02}" for index in range(32)]
+    groups = [f"group-{index:02}" for index in range(0, len(leaves), 2)]
+    entities = [
+        schema.Entity(id=name, kind="source_operator", name=name)
+        for name in [*leaves, "extra"]
+    ]
+    breakdowns = [breakdown("extra-chain", 1)]
+    for group, index in zip(groups, range(0, len(leaves), 2)):
+        pair = leaves[index : index + 2]
+        entities.append(
+            schema.Entity(id=group, kind="nn_module", name=group, child_ids=pair)
+        )
+        # The paired and individual measurements have distinct origins: 2+1+1.
+        for name, children, value in (
+            (f"pair-{index}", pair, 2),
+            (f"exact-{pair[0]}", [pair[0]], 1),
+            (f"exact-{pair[1]}", [pair[1]], 1),
+        ):
+            entities.append(
+                schema.Entity(id=name, kind="chain", name=name, child_ids=children)
+            )
+            breakdowns.append(breakdown(name, value))
+    entities.extend(
+        [
+            schema.Entity(
+                id="extra-chain", kind="chain", name="extra", child_ids=["extra"]
+            ),
+            schema.Entity(
+                id="target", kind="nn_module", name="target", child_ids=groups
+            ),
+            schema.Entity(
+                id="whole",
+                kind="code_stack",
+                name="whole",
+                child_ids=[*leaves, "extra"],
+            ),
+        ]
+    )
+    source = projection_result(
+        entities,
+        breakdowns,
+        [
+            schema.EntityKind(id="chain", child_kinds=["source_operator"]),
+            schema.EntityKind(
+                id="nn_module", child_kinds=["nn_module", "source_operator"]
+            ),
+            schema.EntityKind(id="code_stack", child_kinds=["source_operator"]),
+        ],
+    )
+
+    projected = project_entity_breakdowns(source)
+    values = _values(projected)
+    assert values["target"] == 64
+    assert values["whole"] == 65
+    assert projected.breakdowns[: len(breakdowns)] == breakdowns
