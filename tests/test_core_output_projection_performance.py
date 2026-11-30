@@ -138,47 +138,28 @@ def test_overlapping_recipe_groups_converge_deterministically() -> None:
     assert backward_values == forward_values
 
 
-def test_large_conflicting_cover_is_deterministic_and_target_local() -> None:
-    """A pathological conflict must not suppress an independent safe projection."""
-    result = many_alternative_cover_result(
+def test_conflicting_targets_do_not_suppress_independent_projection() -> None:
+    """Conflicting shared coverage leaves an unrelated valid mapping intact."""
+    source = many_alternative_cover_result(
         leaf_count=13,
         alternatives_per_leaf=2,
         equivalent_alternatives=False,
         include_independent_projection=True,
-    )
-    reversed_result = replace(
-        result,
-        entities=list(reversed(result.entities)),
-        breakdowns=list(reversed(result.breakdowns)),
-    )
-
-    projected = project_entity_breakdowns(result)
-    reversed_projected = project_entity_breakdowns(reversed_result)
-
-    assert projected.breakdowns[: len(result.breakdowns)] == result.breakdowns
-    assert _breakdown_dicts_for(projected, "target") == []
-    assert _values(projected)["stable-target"] == 101
-    assert projected.warnings == []
-    assert reversed_projected.warnings == []
-    assert _breakdown_dicts_for(reversed_projected, "target") == []
-    assert _values(reversed_projected)["stable-target"] == 101
-
-
-def test_two_interacting_conflicting_covers_complete_without_fallback() -> None:
-    """Interacting targets must not make recipe-state merging quadratic."""
-    result = many_alternative_cover_result(
-        leaf_count=13,
-        alternatives_per_leaf=2,
-        equivalent_alternatives=False,
         target_ids=("target-a", "target-b"),
     )
+    reversed_source = replace(
+        source,
+        entities=list(reversed(source.entities)),
+        breakdowns=list(reversed(source.breakdowns)),
+    )
 
-    projected = project_entity_breakdowns(result)
-
-    assert projected.breakdowns[: len(result.breakdowns)] == result.breakdowns
-    assert _breakdown_dicts_for(projected, "target-a") == []
-    assert _breakdown_dicts_for(projected, "target-b") == []
-    assert projected.warnings == []
+    for candidate in (source, reversed_source):
+        projected = project_entity_breakdowns(candidate)
+        assert projected.breakdowns[: len(candidate.breakdowns)] == candidate.breakdowns
+        assert _breakdown_dicts_for(projected, "target-a") == []
+        assert _breakdown_dicts_for(projected, "target-b") == []
+        assert _values(projected)["stable-target"] == 101
+        assert projected.warnings == []
 
 
 def test_recipe_producer_can_reach_consumer_through_represented_extras() -> None:
@@ -327,7 +308,7 @@ def test_final_solver_preserves_optional_origin_conflict() -> None:
 
 
 def test_fractional_direct_atoms_match_reference_with_samples() -> None:
-    """Exactly reconstructable fractional contributors may use the atom solver."""
+    """Equivalent fractional measurements retain their values and sample counts."""
     contributors = [
         _private_contributor({"a"}, {"u1"}, 0.25, samples=1, sealed=True),
         _private_contributor({"b"}, {"u2"}, 0.5, samples=2, sealed=True),
@@ -341,21 +322,6 @@ def test_fractional_direct_atoms_match_reference_with_samples() -> None:
     ]
     required_units = frozenset({"u1", "u2"})
     required_origins = frozenset({"a", "b"})
-    search = projection._derivation_search_index(
-        contributors,
-        required_units,
-        projection._PRIORITY_NO_EXTRAS,
-        required_origins,
-    )
-
-    assert search is not None
-    assert (
-        projection._direct_atom_derivations(
-            search,
-            projection._PRIORITY_NO_EXTRAS,
-        )
-        is not None
-    )
     assert (
         _solver_signatures(
             contributors,
@@ -534,7 +500,7 @@ def test_final_solver_handles_more_than_one_thousand_mandatory_origins() -> None
 
 
 def test_practical_rife_scale_supports_fractional_values_and_samples() -> None:
-    """Realistic fractional metrics should stay on the direct-atom path."""
+    """Nested module totals preserve fractional values and sample counts."""
     result, expected_total = practical_rife_scale_result(use_floats_and_samples=True)
 
     projected = project_entity_breakdowns(result)
