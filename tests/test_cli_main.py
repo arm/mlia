@@ -1262,6 +1262,179 @@ def test_main_dispatches_backend_list(monkeypatch: pytest.MonkeyPatch) -> None:
     format_backend_info.assert_called_once()
 
 
+def test_runtime_list_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runtime listing exposes inspected or declared version provenance."""
+    entries = [
+        {
+            "id": "arm/tool@1.0",
+            "identity": "hash",
+            "installed": False,
+            "operations": ["tool/run"],
+            "version": "1.0",
+        }
+    ]
+    monkeypatch.setattr(mlia_api, "list_runtimes", lambda: entries)
+
+    result = CliRunner().invoke(
+        cli_main.mlia_app, ["backend", "list", "--runtimes", "--json"]
+    )
+
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == entries
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_runtime_list_uses_shared_list_style(
+    monkeypatch: pytest.MonkeyPatch, installed: bool
+) -> None:
+    """CLI users can scan package versions without reading JSON."""
+    monkeypatch.setattr(
+        mlia_api,
+        "list_runtimes",
+        lambda: [
+            {
+                "id": "example/runtime@1.0",
+                "label": "Example runtime",
+                "identity": "runtime-hash",
+                "installed": installed,
+                "operations": ["tool/run", "tool/inspect"],
+                "version": "1.0",
+                "dependencies": [
+                    {
+                        "name": "Example compiler",
+                        "version": "2.0",
+                        "delivery": "SDK 2026.11",
+                        "featured": True,
+                    },
+                    {
+                        "name": "rich",
+                        "version": "13.7.1",
+                        "source": "wheel",
+                    },
+                ],
+            }
+        ],
+    )
+
+    result = CliRunner().invoke(cli_main.mlia_app, ["backend", "list", "--runtimes"])
+
+    assert result.exit_code == 0
+    status = "installed" if installed else "not installed"
+    assert f"Example runtime ({status})" in _strip_ansi(result.stdout)
+    assert "Runtime ID: example/runtime@1.0" in _strip_ansi(result.stdout)
+    assert "Provides:" in result.stdout
+    assert "Components:" in result.stdout
+    assert "Key component" not in result.stdout
+    assert "tool/run" in result.stdout
+    assert "tool/inspect" in result.stdout
+    assert "runtime-hash" not in result.stdout
+    assert "declared" not in result.stdout
+    assert "Example compiler" in result.stdout
+    assert "SDK 2026.11" in result.stdout
+    assert "rich" not in result.stdout
+    assert "Additional Python requirement: 1" in result.stdout
+    assert (
+        result.stdout.count(
+            "Run 'mlia backend list --runtimes --json' to see all the "
+            "Python requirements."
+        )
+        == 1
+    )
+
+
+def test_runtime_list_displays_provider_text_literally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Brackets in provider labels are content rather than Rich markup."""
+    monkeypatch.setattr(
+        mlia_api,
+        "list_runtimes",
+        lambda: [
+            {
+                "id": "example/runtime@1.0",
+                "label": "Runtime [beta]",
+                "operations": [],
+                "dependencies": [
+                    {
+                        "name": "Compiler [beta]",
+                        "version": "2.0",
+                        "delivery": "SDK [/oops]",
+                        "featured": True,
+                    }
+                ],
+            }
+        ],
+    )
+
+    result = CliRunner().invoke(cli_main.mlia_app, ["backend", "list", "--runtimes"])
+
+    assert result.exit_code == 0
+    assert "Runtime [beta]" in _strip_ansi(result.stdout)
+    assert "Compiler [beta]" in _strip_ansi(result.stdout)
+    assert "SDK [/oops]" in _strip_ansi(result.stdout)
+
+
+def test_runtime_list_shows_requirement_without_exact_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A range remains visible when no package version is known."""
+    monkeypatch.setattr(
+        mlia_api,
+        "list_runtimes",
+        lambda: [
+            {
+                "id": "example/runtime@1.0",
+                "installed": False,
+                "operations": ["tool/run"],
+                "dependencies": [
+                    {"name": "foo", "requirement": "foo>=2,<3", "source": "wheel"}
+                ],
+            }
+        ],
+    )
+
+    result = CliRunner().invoke(cli_main.mlia_app, ["backend", "list", "--runtimes"])
+
+    assert result.exit_code == 0
+    assert "foo>=2,<3" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("dependency", "visible_escape"),
+    [
+        (
+            {"name": "foo", "requirement": "foo @ https://example.com/\x1b[31m"},
+            "\\x1b[31m",
+        ),
+        ({"name": "foo", "version": "1.0\x1b[32m"}, "\\x1b[32m"),
+    ],
+)
+def test_runtime_list_escapes_dependency_control_characters(
+    monkeypatch: pytest.MonkeyPatch,
+    dependency: dict[str, str],
+    visible_escape: str,
+) -> None:
+    """Dependency metadata cannot inject terminal controls into the listing."""
+    monkeypatch.setattr(
+        mlia_api,
+        "list_runtimes",
+        lambda: [
+            {
+                "id": "example/runtime@1.0",
+                "installed": False,
+                "operations": ["tool/run"],
+                "dependencies": [{**dependency, "source": "wheel"}],
+            }
+        ],
+    )
+
+    result = CliRunner().invoke(cli_main.mlia_app, ["backend", "list", "--runtimes"])
+
+    assert result.exit_code == 0
+    assert visible_escape in result.stdout
+    assert "\x1b" not in result.stdout
+
+
 def test_main_dispatches_target_list(monkeypatch: pytest.MonkeyPatch) -> None:
     """The target list command should run through the main mlia entry point."""
     format_target_info = MagicMock()

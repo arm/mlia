@@ -285,6 +285,8 @@ def _build_runtime(
     }
     if runtime.get("label"):
         data["label"] = runtime["label"]
+    if "components" in runtime:
+        data["components"] = runtime["components"]
     if architecture:
         data["architecture"] = architecture
     if runtime.get("indexes"):

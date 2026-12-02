@@ -14,15 +14,26 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import zipfile
 from contextlib import contextmanager
+from email import message_from_bytes
 from pathlib import Path
 from typing import Any, Iterator, cast
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
+from packaging.markers import Marker, default_environment
+from packaging.requirements import Requirement
+from packaging.utils import (
+    InvalidWheelFilename,
+    canonicalize_name,
+    parse_wheel_filename,
+)
 from uv import find_uv_bin
 
 from mlia.core.errors import ConfigurationError
@@ -41,6 +52,204 @@ def operation_label(definition: RuntimeDefinition, operation: str) -> str:
     """Read a provider's operation label with an identifier fallback."""
     spec = definition.data["operations"][operation]
     return str(spec.get("label") or operation.replace("/", " ").replace("-", " "))
+
+
+def runtime_package_version(
+    manager: RuntimeManager, definition: RuntimeDefinition, installed: bool
+) -> str:
+    """Inspect a ready runtime, falling back to its declared package pin."""
+    requirement = Requirement(str(definition.data["package"]))
+    declared = next(iter(requirement.specifier)).version
+    if installed:
+        package_name = canonicalize_name(requirement.name)
+        versions = runtime_installed_versions(manager, definition)
+        if version := versions.get(package_name):
+            return version
+    return declared
+
+
+def runtime_dependencies(
+    manager: RuntimeManager, definition: RuntimeDefinition, installed: bool
+) -> list[dict[str, str | bool]]:
+    """Read direct worker requirements and inspect an existing runtime only."""
+    package = Requirement(definition.data["package"])
+    package_name = canonicalize_name(package.name)
+    requirements: list[tuple[str, Requirement]] = []
+    for wheel in definition.data.get("wheels", []):
+        path = contained(definition.path.parent, wheel["source"])
+        name, _, _, _ = parse_wheel_filename(path.name)
+        if name != package_name:
+            continue
+        try:
+            if not path.is_file():
+                raise ValueError("Wheel file is missing")
+            if digest(path) != wheel["sha256"]:
+                raise ValueError("SHA-256 mismatch")
+            with zipfile.ZipFile(path) as archive:
+                metadata_paths = [
+                    name
+                    for name in archive.namelist()
+                    if name.endswith(".dist-info/METADATA")
+                ]
+                if len(metadata_paths) != 1:
+                    raise ValueError("Expected one wheel METADATA file")
+                metadata = message_from_bytes(archive.read(metadata_paths[0]))
+                requirements = [
+                    (value, Requirement(value))
+                    for value in metadata.get_all("Requires-Dist", [])
+                ]
+        except (OSError, zipfile.BadZipFile, KeyError, ValueError) as exc:
+            raise ConfigurationError(
+                f"Invalid bundled runtime wheel {path}: {exc}"
+            ) from exc
+        break
+
+    installed_versions = (
+        runtime_installed_versions(manager, definition) if installed else {}
+    )
+
+    marker_environment: dict[str, str] = {
+        key: str(value) for key, value in default_environment().items()
+    }
+    python_version, python_full_version = _runtime_python_versions(
+        manager, definition, installed
+    )
+    marker_environment.update(
+        {
+            "platform_machine": str(
+                definition.data.get("architecture") or platform.machine()
+            ),
+            "sys_platform": str(definition.data.get("platform", "linux")),
+            "platform_system": "Linux",
+        }
+    )
+    if python_version:
+        marker_environment["python_version"] = python_version
+    if python_full_version:
+        marker_environment["python_full_version"] = python_full_version
+    unknown_interpreter_fields = {
+        "implementation_name",
+        "implementation_version",
+        "platform_python_implementation",
+    }
+    if python_version is None:
+        unknown_interpreter_fields.add("python_version")
+    if python_full_version is None:
+        unknown_interpreter_fields.add("python_full_version")
+    selected_extras = package.extras or {""}
+    result: list[dict[str, str | bool]] = []
+    for original, requirement in requirements:
+        if requirement.marker and not any(
+            _marker_may_apply(
+                requirement.marker,
+                {**marker_environment, "extra": extra},
+                unknown_interpreter_fields,
+            )
+            for extra in selected_extras
+        ):
+            continue
+        name = canonicalize_name(requirement.name)
+        pins = list(requirement.specifier)
+        declared = (
+            pins[0].version
+            if len(pins) == 1
+            and pins[0].operator == "=="
+            and "*" not in pins[0].version
+            else None
+        )
+        if declared is None and requirement.url:
+            try:
+                _, wheel_version, _, _ = parse_wheel_filename(
+                    Path(unquote(urlsplit(requirement.url).path)).name
+                )
+                declared = str(wheel_version)
+            except InvalidWheelFilename:
+                pass
+        actual = installed_versions.get(name)
+        entry: dict[str, str | bool] = {
+            "name": requirement.name,
+            "requirement": original,
+            "source": "wheel",
+        }
+        if installed:
+            entry["available"] = actual is not None
+        if version := actual or declared:
+            entry["version"] = version
+        result.append(entry)
+    return sorted(result, key=lambda entry: str(entry["name"]))
+
+
+def _marker_may_apply(
+    marker: Marker, environment: dict[str, str], unknown_fields: set[str]
+) -> bool:
+    """Evaluate known marker clauses while retaining unknown interpreter clauses."""
+
+    def evaluate(parts: list[Any]) -> bool:
+        groups: list[list[bool]] = [[]]
+        for part in parts:
+            if isinstance(part, list):
+                groups[-1].append(evaluate(part))
+            elif isinstance(part, tuple):
+                lhs, op, rhs = part
+                if (
+                    lhs.serialize() in unknown_fields
+                    or rhs.serialize() in unknown_fields
+                ):
+                    groups[-1].append(True)
+                else:
+                    clause = Marker(
+                        f"{lhs.serialize()} {op.serialize()} {rhs.serialize()}"
+                    )
+                    groups[-1].append(clause.evaluate(environment=environment))
+            elif part == "or":
+                groups.append([])
+        return any(all(group) for group in groups)
+
+    return evaluate(marker._markers)
+
+
+def _runtime_inventory(
+    manager: RuntimeManager, definition: RuntimeDefinition
+) -> dict[str, Any]:
+    """Read the package and interpreter inventory saved during installation."""
+    try:
+        record = json.loads((manager.location(definition) / "ready.json").read_text())
+        if not isinstance(record, dict):
+            return {}
+        inventory = record.get("interpreter", {})
+        return inventory if isinstance(inventory, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def runtime_installed_versions(
+    manager: RuntimeManager, definition: RuntimeDefinition
+) -> dict[str, str]:
+    """Read installed package versions without running the runtime interpreter."""
+    packages = _runtime_inventory(manager, definition).get("packages", {})
+    if not isinstance(packages, dict):
+        return {}
+    return {
+        canonicalize_name(name): version
+        for name, version in packages.items()
+        if isinstance(name, str) and isinstance(version, str)
+    }
+
+
+def _runtime_python_versions(
+    manager: RuntimeManager, definition: RuntimeDefinition, installed: bool
+) -> tuple[str | None, str | None]:
+    """Use a recorded runtime version, or the numeric selector if available."""
+    if installed:
+        version = _runtime_inventory(manager, definition).get("python", "")
+        if isinstance(version, str) and (
+            match := re.match(r"(\d+)\.(\d+)\.(\d+)\b", version)
+        ):
+            return f"{match[1]}.{match[2]}", match[0]
+    selector = str(definition.data.get("python", ""))
+    if match := re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?", selector):
+        return f"{match[1]}.{match[2]}", selector if match[3] else None
+    return None, None
 
 
 def _environment() -> dict[str, str]:

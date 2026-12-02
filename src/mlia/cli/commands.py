@@ -17,6 +17,7 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 from typer.completion import completion_init, show_callback
 
 from mlia import __version__
@@ -40,7 +41,7 @@ from mlia.plugins.plugins import (
 )
 from mlia.plugins.registry import list_entry_points
 from mlia.utils.boundaries.completion import install_shell_completion_with_notice
-from mlia.utils.console import create_section_header
+from mlia.utils.console import create_section_header, escape_control_characters
 
 if TYPE_CHECKING:
     from mlia.check import CheckRequest
@@ -485,7 +486,9 @@ def _create_list_table(settings: ApplicationSettings) -> Table:
     )
 
 
-def _print_list_table(settings: ApplicationSettings, title: str, table: Table) -> None:
+def _print_list_table(
+    settings: ApplicationSettings, title: str | Text, table: Table
+) -> None:
     """Print a CLI list table in the shared panel style."""
     width = min(LIST_TABLE_WIDTH, settings.console.size.width)
 
@@ -580,6 +583,73 @@ def format_backend_info(settings: ApplicationSettings) -> None:
         table.add_row(*row)
 
     _print_list_table(settings, "Backends", table)
+
+
+def format_runtime_info(
+    settings: ApplicationSettings, runtimes: list[dict[str, Any]]
+) -> None:
+    """Show runtime and dependency versions in the shared list style."""
+    if not runtimes:
+        settings.console.print("No runtimes found.")
+        return
+
+    has_hidden_requirements = False
+    for runtime in runtimes:
+        dependencies = runtime.get("dependencies", [])
+        featured = [item for item in dependencies if item.get("featured")]
+        shown = featured or dependencies
+        table = _create_list_table(settings)
+        table.width = min(76, LIST_TABLE_WIDTH - 4, settings.console.size.width - 4)
+        table.header_style = "dim"
+        summary = Text()
+        if runtime.get("label"):
+            summary.append("Runtime ID:", style="tbl.heading")
+            summary.append(f" {runtime['id']}\n")
+        if operations := runtime.get("operations"):
+            summary.append("Provides:", style="tbl.header")
+            summary.append("\n")
+            for operation in operations:
+                summary.append(f" {operation}\n")
+        summary.append(
+            "Components:" if featured else "Python requirements:",
+            style="tbl.header",
+        )
+        table.title = summary
+        table.title_justify = "left"
+        if featured and len(featured) < len(dependencies):
+            has_hidden_requirements = True
+            count = len(dependencies) - len(featured)
+            noun = "requirement" if count == 1 else "requirements"
+            table.caption = f"Additional Python {noun}: {count}"
+            table.caption_justify = "left"
+        table.add_column("Name", style="tbl.name")
+        table.add_column("Version", no_wrap=True)
+        has_delivery = any(dependency.get("delivery") for dependency in shown)
+        if has_delivery:
+            table.add_column("Delivery")
+        for dependency in shown:
+            version = dependency.get("version")
+            name = dependency.get("requirement") if not version else None
+            row = [
+                Text(escape_control_characters(str(name or dependency["name"]))),
+                Text(escape_control_characters(str(version or "unknown"))),
+            ]
+            if has_delivery:
+                row.append(Text(str(dependency.get("delivery") or "-")))
+            table.add_row(*row)
+        if not shown:
+            table.add_row("No components declared", "-")
+        title = Text(str(runtime.get("label") or runtime["id"]))
+        installed = runtime.get("installed")
+        status = "installed" if installed else "not installed"
+        title.append(f" ({status})", style="dim" if installed else "dim italic")
+        _print_list_table(settings, title, table)
+    if has_hidden_requirements:
+        settings.console.print(
+            "Run 'mlia backend list --runtimes --json' to see all the "
+            "Python requirements.",
+            style="dim",
+        )
 
 
 mlia_app = typer.Typer(
@@ -962,20 +1032,25 @@ def backend_list(
         bool,
         typer.Option("--runtimes", help="List supplied isolated runtime definitions"),
     ] = False,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Output runtime details as JSON")
+    ] = False,
     debug: bool = debug_option(),
 ) -> None:
     """List available backend plugins and backend installation status."""
     _setup_command_logging(debug)
+    if json_output and not runtimes:
+        raise typer.BadParameter("--json requires --runtimes.")
     if runtimes:
         try:
-            typer.echo(
-                json.dumps(
-                    importlib.import_module("mlia.api").list_runtimes(), indent=2
-                )
-            )
+            entries = importlib.import_module("mlia.api").list_runtimes()
         except ConfigurationError as err:
             typer.echo(f"Error: {err}", err=True)
             raise typer.Exit(code=1) from err
+        if json_output:
+            typer.echo(json.dumps(entries, indent=2))
+        else:
+            format_runtime_info(ctx.obj, entries)
     else:
         format_backend_info(ctx.obj)
 

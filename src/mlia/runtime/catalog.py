@@ -27,7 +27,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from packaging.requirements import Requirement
-from packaging.utils import parse_wheel_filename
+from packaging.utils import canonicalize_name, parse_wheel_filename
 
 from mlia.core.errors import ConfigurationError
 from mlia.utils.filesystem import get_mlia_resource_dirs
@@ -60,6 +60,7 @@ class RuntimeDefinition:
             source_template = str(data["id"]).endswith("@{version}")
             data["id"] = _runtime_id(data["id"], data.get("provider_package"))
             _validate_runtime(data)
+            _validate_components(data.get("components", []))
             _validate_package(data)
             _validate_wheels(data, path.parent)
             validate_operations(data.get("operations"))
@@ -228,6 +229,32 @@ def _validate_label(label: Any, field: str = "Runtime label") -> None:
         )
     ):
         raise ValueError(f"{field} must be nonempty single-line text")
+
+
+def _validate_components(value: Any) -> None:
+    """Validate provider-selected components and non-Python versions."""
+    if not isinstance(value, list):
+        raise ValueError("Runtime components must be a list")
+    names: set[str] = set()
+    for component in value:
+        if not isinstance(component, dict) or set(component) - {
+            "name",
+            "version",
+            "delivery",
+        }:
+            raise ValueError("Runtime component has unsupported fields")
+        if "name" not in component:
+            raise ValueError("Runtime component requires a name")
+        _validate_label(component["name"], "Runtime component name")
+        for attribute in ("version", "delivery"):
+            if attribute in component:
+                if component[attribute] is None:
+                    raise ValueError(f"Runtime component {attribute} must be text")
+                _validate_label(component[attribute], f"Runtime component {attribute}")
+        name = canonicalize_name(component["name"])
+        if name in names:
+            raise ValueError(f"Duplicate runtime component: {component['name']}")
+        names.add(name)
 
 
 def _validate_package(data: dict[str, Any]) -> None:

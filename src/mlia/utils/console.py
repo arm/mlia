@@ -7,11 +7,20 @@ from __future__ import annotations
 import locale
 import shutil
 import sys
+import unicodedata
 from typing import Iterable
 
 from rich.console import Console, RenderableType
 from rich.table import Table, box
 from rich.text import Text
+
+
+def escape_control_characters(value: str) -> str:
+    """Display untrusted text without emitting terminal control characters."""
+    return "".join(
+        ascii(char)[1:-1] if unicodedata.category(char).startswith("C") else char
+        for char in value
+    )
 
 
 def create_section_header(

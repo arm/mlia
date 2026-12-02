@@ -46,6 +46,10 @@ python = "3.11"
 id = "test/public"
 label = "Test runtime"
 architectures = ["x86_64", "aarch64"]
+[[tool.mlia.runtime.components]]
+name = "Example SDK"
+version = "2.0"
+delivery = "Release 2026.11"
 [tool.mlia.runtime.operations.echo]
 label = "Test operation"
 entrypoint = "worker:run"
@@ -72,6 +76,13 @@ def test_build_and_sdist_rebuild(
         definition.verify_sources()
         assert definition.data["package"] == "test-worker==1.0"
         assert definition.data["label"] == "Test runtime"
+        assert definition.data["components"] == [
+            {
+                "name": "Example SDK",
+                "version": "2.0",
+                "delivery": "Release 2026.11",
+            }
+        ]
         assert definition.data["operations"]["echo"]["label"] == "Test operation"
         assert "artifacts" not in definition.data
         assert (

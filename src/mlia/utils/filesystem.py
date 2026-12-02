@@ -47,18 +47,21 @@ def get_mlia_resource_dirs() -> tuple[Path, ...]:
             if candidate.exists():
                 resource_dirs.append(candidate)
 
-    # Fallback: inspect installed distributions for packaged resources
+    # Fallback: inspect distributions only when they point to a new resource path.
+    known_paths = set(resource_dirs)
     try:
         for dist in metadata.distributions():
+            candidate = Path(dist.locate_file("mlia/resources"))
+            if candidate in known_paths or not candidate.exists():
+                continue
             files = dist.files or []
             has_resources = any(
                 str(file).startswith("mlia/resources/") for file in files
             )
             if not has_resources:
                 continue
-            candidate = Path(dist.locate_file("mlia/resources"))
-            if candidate.exists():
-                resource_dirs.append(candidate)
+            resource_dirs.append(candidate)
+            known_paths.add(candidate)
     except Exception:  # pragma: no cover - defensive guard
         pass
 

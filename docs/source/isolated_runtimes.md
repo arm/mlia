@@ -43,6 +43,33 @@ List the available runtime IDs and the operations they provide:
 mlia backend list --runtimes
 ```
 
+The normal listing shows runtime IDs, operations, and provider-selected component
+versions. Use `mlia backend list --runtimes --json` for all direct Python
+requirements, runtime identities, and installation status. Python package
+versions come from the installed runtime when available, or from exact pins
+otherwise.
+
+The listing includes backend and converter runtimes from installed providers.
+These versions do not establish compatibility with another toolchain or SDK
+delivery; use the selected execution profile and provider release guidance.
+
+Providers select the components worth showing in the normal listing. Add
+optional entries to the provider runtime project's `pyproject.toml`; the build
+copies them into the runtime manifest:
+
+```toml
+[[tool.mlia.runtime.components]]
+name = "Example native compiler"
+version = "2026.11"
+delivery = "SDK 2026.11"
+```
+
+For a direct Python requirement, use its package name and omit `version`: MLIA
+reads the version from the worker wheel or installed runtime. Other entries can
+describe native tools whose versions are absent from Python package metadata.
+`version` and `delivery` may be omitted when unknown. Provider declarations are
+not compatibility checks or evidence of an installed component.
+
 IDs such as `arm/nx/public@VERSION` identify a particular backend variant and
 version. Current runtime versions follow the corresponding plugin package version.
 Several versions may be available together.

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Sequence, TypedDict, cast
 
 import click
+from packaging.utils import canonicalize_name
 
 from mlia.backend.config import AnalysisMode, BackendType
 from mlia.backend.manager import ensure_backends_installed, get_installation_manager
@@ -40,7 +41,13 @@ from mlia.core.logging import close_configured_handlers, setup_logging
 from mlia.core.output_persistence import persist_standardized_output
 from mlia.core.output_validation import collect_validation_errors
 from mlia.core.settings import ApplicationSettings
-from mlia.runtime.catalog import catalog_snapshot
+from mlia.runtime.catalog import catalog_snapshot, load_catalog
+from mlia.runtime.manager import (
+    RuntimeManager,
+    runtime_dependencies,
+    runtime_installed_versions,
+    runtime_package_version,
+)
 from mlia.target.config import get_builtin_target_profile_path, load_profile
 from mlia.target.registry import (
     get_optimization_profile,
@@ -1152,19 +1159,53 @@ def get_advisor(
 
 def list_runtimes() -> list[dict[str, Any]]:
     """List supplied runtime identities, operations and installation status."""
-    from mlia.runtime.catalog import load_catalog
-    from mlia.runtime.manager import RuntimeManager
-
     manager = RuntimeManager()
-    return [
-        {
+    result = []
+    for item in load_catalog().values():
+        installed = manager.ready(item)
+        version = runtime_package_version(manager, item, installed)
+        dependencies = runtime_dependencies(manager, item, installed)
+        installed_versions = (
+            runtime_installed_versions(manager, item) if installed else {}
+        )
+        wheel_dependencies: dict[str, list[dict[str, Any]]] = {}
+        for dependency in dependencies:
+            name = canonicalize_name(str(dependency["name"]))
+            wheel_dependencies.setdefault(name, []).append(dependency)
+        for component in item.data.get("components", []):
+            component_name = canonicalize_name(component["name"])
+            matches = wheel_dependencies.get(component_name, [])
+            if "version" not in component and len(matches) == 1:
+                dependency = matches[0]
+                dependency["featured"] = True
+                if "delivery" in component:
+                    dependency["delivery"] = component["delivery"]
+                continue
+            entry: dict[str, str | bool] = {
+                "name": component["name"],
+                "source": "provider",
+                "featured": True,
+            }
+            if "version" in component:
+                entry["version"] = component["version"]
+            elif installed_version := installed_versions.get(component_name):
+                entry["version"] = installed_version
+                entry["available"] = True
+            if "delivery" in component:
+                entry["delivery"] = component["delivery"]
+            dependencies.append(entry)
+        record = {
             "id": item.name,
             "identity": item.identity,
-            "installed": manager.ready(item),
+            "installed": installed,
             "operations": sorted(item.data["operations"]),
+            "version": version,
+            "dependencies": sorted(dependencies, key=lambda entry: str(entry["name"])),
         }
-        for item in load_catalog().values()
-    ]
+        if label := item.data.get("label"):
+            record["label"] = label
+        result.append(record)
+    return result
 
 
 @catalog_snapshot()
