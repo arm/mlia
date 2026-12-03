@@ -265,7 +265,7 @@ def _environment() -> dict[str, str]:
 def _run(
     command: list[str],
     log: Path,
-    timeout: float,
+    timeout: float | None,
     *,
     env: dict[str, str],
     cwd: Path | None = None,
@@ -291,7 +291,7 @@ def _run(
 
 def _wait_for_process(
     process: subprocess.Popen[bytes],
-    timeout: float,
+    timeout: float | None,
     progress: str | None,
     log: Path,
 ) -> int:
@@ -437,9 +437,9 @@ class RuntimeManager:
         payload: dict[str, Any],
         output_dir: Path,
         *,
-        timeout: float = 3600,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Execute a ready runtime while preventing concurrent removal."""
+        """Execute a ready runtime without a deadline unless a timeout is supplied."""
         log_boundary_action(logger, f"Executing runtime {definition.name}: {operation}")
         with self._lock(definition, shared=True):
             if not self.ready(definition):
@@ -616,6 +616,7 @@ class RuntimeManager:
                 operation,
                 {},
                 destination / ".validation",
+                timeout=3600,
                 handshake=True,
             )
         temporary = destination / "ready.tmp"
@@ -638,7 +639,7 @@ class RuntimeManager:
         payload: dict[str, Any],
         output_dir: Path,
         *,
-        timeout: float = 3600,
+        timeout: float | None = None,
         handshake: bool = False,
     ) -> dict[str, Any]:
         if operation not in definition.data["operations"]:

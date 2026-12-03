@@ -190,7 +190,9 @@ def runtime(tmp_path: Path, source: str, variant: str = "public") -> RuntimeDefi
     return RuntimeDefinition.load(manifest)
 
 
-def test_runtime_isolated_and_reused(tmp_path: Path) -> None:
+def test_runtime_isolated_and_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     definition = runtime(
         tmp_path,
         "import sys\ndef run(request):\n"
@@ -199,7 +201,10 @@ def test_runtime_isolated_and_reused(tmp_path: Path) -> None:
     manager = RuntimeManager(tmp_path / "installed")
     installed = manager.install(definition)
     assert installed == manager.root / definition.name / platform.machine()
+    wait = MagicMock(wraps=_wait_for_process)
+    monkeypatch.setattr("mlia.runtime.manager._wait_for_process", wait)
     result = manager.execute(definition, "echo", {}, tmp_path / "jobs")
+    assert wait.call_args.args[1] is None
     assert result["payload"]["prefix"] == str(installed / "venv")
     assert result["payload"]["prefix"] != sys.prefix
     assert result["payload"]["base"] != result["payload"]["prefix"]
