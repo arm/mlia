@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, call, patch
 import click
 import pytest
 import typer.completion
+from rich.console import Console
 from typer import rich_utils
 from typer.testing import CliRunner
 
@@ -54,6 +55,63 @@ TYPER_HELP_STYLE_NAMES = (
 def _strip_ansi(value: str) -> str:
     """Remove ANSI escape sequences from captured CLI output."""
     return ANSI_ESCAPE_RE.sub("", value)
+
+
+@pytest.mark.parametrize("width", [84, 160, 200])
+def test_plugin_list_preserves_shorter_fields_when_they_fit(
+    monkeypatch: pytest.MonkeyPatch, width: int
+) -> None:
+    """Keep four columns while giving entry points the remaining space."""
+    plugin = SimpleNamespace(
+        name="neural_technology_profiling_data",
+        value=(
+            "mlia.backend.neural_technology_profiling_data.plugin:"
+            "NeuralTechnologyProfilingDataPlugin"
+        ),
+        dist_name="mlia-neural-technology",
+        dist_version="0.1.3.dev23+f786772.dirty",
+    )
+    monkeypatch.setattr(cli_commands, "list_entry_points", lambda group: [plugin])
+    console = Console(
+        width=width, force_terminal=False, record=True, theme=cli_settings.NO_COLOR
+    )
+
+    cli_commands._log_plugin_table(
+        ApplicationSettings(console=console), "Backend Plugins", "test"
+    )
+
+    output = console.export_text()
+    assert all(len(line) <= width for line in output.splitlines())
+    panel_width = len(output.splitlines()[0])
+    if width < 200:
+        assert panel_width == width
+    else:
+        assert panel_width < width
+    if width >= 160:
+        assert plugin.name in output
+        assert plugin.dist_name in output
+        assert plugin.dist_version in output
+    if width == 200:
+        assert plugin.value in output
+
+
+def test_plugin_list_uses_less_than_terminal_for_short_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A short four-column list should not fill a wide terminal."""
+    plugin = SimpleNamespace(
+        name="test", value="module:Plugin", dist_name="package", dist_version="1.0"
+    )
+    monkeypatch.setattr(cli_commands, "list_entry_points", lambda group: [plugin])
+    console = Console(
+        width=160, force_terminal=False, record=True, theme=cli_settings.NO_COLOR
+    )
+
+    cli_commands._log_plugin_table(
+        ApplicationSettings(console=console), "Backend Plugins", "test"
+    )
+
+    assert len(console.export_text().splitlines()[0]) < 160
 
 
 @pytest.fixture(autouse=True)

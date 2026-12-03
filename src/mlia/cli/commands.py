@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import click
 import typer
+from rich.cells import cell_len
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -424,6 +425,24 @@ def _log_plugin_table(settings: ApplicationSettings, title: str, group: str) -> 
         settings.console.print("No plugins found.", style="warning")
         return
 
+    rows = [
+        (
+            plugin.name,
+            plugin.value,
+            plugin.dist_name or "-",
+            plugin.dist_version or "-",
+        )
+        for plugin in plugins
+    ]
+    headings = ("Name", "Entry Point", "Package", "Version")
+    styles = ("tbl.name", "tbl.highlight", None, "tbl.version")
+    column_widths = [
+        max(16, cell_len(heading), *(cell_len(row[index]) for row in rows))
+        for index, heading in enumerate(headings)
+    ]
+    width = min(settings.console.size.width, sum(column_widths) + 12)
+    # Keep shorter fields whole when at least 20 cells remain for entry points.
+    keep_short_fields = width >= sum(column_widths[index] for index in (0, 2, 3)) + 32
     table = Table(
         box=None,
         border_style="tbl.border",
@@ -433,35 +452,19 @@ def _log_plugin_table(settings: ApplicationSettings, title: str, group: str) -> 
         expand=True,
     )
 
-    table.add_column(
-        "Name",
-        style="tbl.name",
-        no_wrap=True,
-    )
-    table.add_column(
-        "Entry Point",
-        style="tbl.highlight",
-        overflow="fold",
-        max_width=(LIST_TABLE_WIDTH // 2),
-    )
-    table.add_column(
-        "Package",
-    )
-    table.add_column(
-        "Version",
-        style="tbl.version",
-        no_wrap=True,
-    )
-
-    for plugin in plugins:
-        table.add_row(
-            plugin.name,
-            plugin.value,
-            plugin.dist_name or "-",
-            plugin.dist_version or "-",
+    for index, heading in enumerate(headings):
+        fixed = keep_short_fields and index != 1
+        ratio = None if fixed else (1 if keep_short_fields else column_widths[index])
+        table.add_column(
+            heading,
+            style=styles[index],
+            overflow="fold",
+            no_wrap=fixed,
+            width=column_widths[index] if fixed else None,
+            ratio=ratio,
         )
-
-    width = min(LIST_TABLE_WIDTH, settings.console.size.width)
+    for row in rows:
+        table.add_row(*row)
 
     settings.console.print(
         Panel(
