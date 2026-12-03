@@ -5,8 +5,9 @@
 import json
 import platform
 import shutil
+from io import StringIO
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -431,8 +432,12 @@ def test_local_install_rejects_overlapping_host_variant(
     assert marker.exists()
 
 
+@pytest.mark.parametrize("json_output", [False, True])
 def test_plan_preview_validates_resolved_options_without_installing(
-    managed_backend: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    managed_backend: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    json_output: bool,
 ) -> None:
     """Preview validates resolved options without creating runtime environments."""
     from typing import Any
@@ -471,6 +476,13 @@ def test_plan_preview_validates_resolved_options_without_installing(
     )
     definition = runtime(tmp_path, "def run(request): return {}, []\n")
     selection = default_profile(tmp_path, definition)
+    plugin = MagicMock()
+    plugin.name = "preview"
+    plugin.enabled.return_value = True
+    plugin.execution_plan.return_value = {"note": ":warning:"}
+    plugins = AnalysisPluginRegistry()
+    plugins.register(plugin)
+    stream = StringIO()
     result = execute_check(
         CheckRequest(
             target_profile=str(target_path),
@@ -478,12 +490,24 @@ def test_plan_preview_validates_resolved_options_without_installing(
             performance=True,
             execution_profile=selection,
             show_plan=True,
+            json_output=json_output,
             output_dir=tmp_path / "output",
             settings=CheckSettings(backend_options={"managed-tool": {"count": 2}}),
         ),
-        analysis_plugin_registry=AnalysisPluginRegistry(),
+        output_stream=stream,
+        analysis_plugin_registry=plugins,
     )
     assert json.loads(result.report)["profile"] == "test/vgf"
+    assert (
+        json.loads(result.report)["analysis_plugins"]["preview"]["note"] == ":warning:"
+    )
+    if json_output:
+        assert json.loads(stream.getvalue())["profile"] == "test/vgf"
+    else:
+        assert "Execution plan" in stream.getvalue()
+        assert "test/vgf" in stream.getvalue()
+    assert ":warning:" in stream.getvalue()
+    assert not stream.closed
     assert validated == [{"managed-tool": {"count": 2}}]
     assert not (tmp_path / "output").exists()
     assert not RuntimeManager().root.exists()

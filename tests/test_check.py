@@ -18,11 +18,73 @@ import mlia.api
 from mlia import check as check_api
 from mlia.check import CheckError, CheckRequest, execute_check, prepare_check
 from mlia.core import check_validation
+from mlia.core.application_settings import NO_COLOR
 from mlia.core.context import ExecutionContext
 from mlia.core.logging import setup_logging
 from mlia.core.settings import ApplicationSettings, ThemeName
 from mlia.plugins.analysis import AnalysisPluginRegistry
 from mlia.utils.logging import log_boundary_action
+
+
+@pytest.mark.parametrize("use_mlia_theme", [False, True])
+def test_plan_preview_renders_summary_and_analysis_plugins(
+    use_mlia_theme: bool,
+) -> None:
+    """Show a concise plan without interpreting runtime labels as markup."""
+    output = StringIO()
+    plan = {
+        "profile": "test/profile[beta]",
+        "profile_sha256": "a" * 64,
+        "stages": [
+            {
+                "stage": "convert",
+                "operation": "test/convert",
+                "runtime": "test/runtime@1.0",
+                "identity": "b" * 64,
+                "checks": "runtime preflight required",
+            }
+        ],
+        "analysis_plugins": {"report[beta]": {"mode": "summary"}},
+    }
+
+    console = Console(file=output, width=80, theme=NO_COLOR if use_mlia_theme else None)
+    check_api._print_plan(console, plan)
+
+    text = output.getvalue()
+    assert "Execution plan" in text
+    assert "test/profile[beta]" in text
+    assert "test/convert" in text
+    assert "test/runtime@1.0" in text
+    assert "runtime preflight required" in text
+    assert "report[beta]" in text
+    assert "a" * 64 not in text
+    assert "b" * 64 not in text
+
+
+def test_plan_preview_escapes_control_characters() -> None:
+    """Profile and stage metadata cannot emit terminal control sequences."""
+    output = StringIO()
+    plan = {
+        "profile": "test/profile\x1b[31m",
+        "stages": [
+            {
+                "stage": "con\nvert",
+                "operation": "test/run\x1b[31m",
+                "runtime": "test/runtime@1\x1b[31m",
+                "checks": "preflight\x1b[31m",
+            }
+        ],
+    }
+
+    check_api._print_plan(Console(file=output, width=80, no_color=True), plan)
+
+    text = output.getvalue()
+    assert "test/profile\\x1b[31m" in text
+    assert "con\\nvert" in text
+    assert "test/run\\x1b[31m" in text
+    assert "test/runtime@1\\x1b[31m" in text
+    assert "preflight\\x1b[31m" in text
+    assert "\x1b" not in text
 
 
 @pytest.mark.parametrize(

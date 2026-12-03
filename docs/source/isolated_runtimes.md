@@ -31,6 +31,10 @@ by that check. To inspect those choices before installation or execution:
 mlia check -t neural-technology model.vgf --performance --show-plan
 ```
 
+The preview lists the selected stages, operations, runtimes, and preflight
+checks. Add `--json` for the complete plan, including profile and runtime
+identities.
+
 A missing converter plugin produces an error identifying the package to install.
 MLIA installs backend dependencies automatically, but does not install frontend
 plugins on your behalf.

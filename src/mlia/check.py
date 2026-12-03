@@ -8,6 +8,7 @@ running an analysis. Execution is the sole owner of the check lifecycle.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -16,6 +17,9 @@ from pathlib import Path
 from typing import Any, Literal, TextIO
 
 from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
 
 from mlia.core.application_settings import (
     NO_COLOR,
@@ -32,6 +36,7 @@ from mlia.core.output_rendering import check_report, standardized_output_to_json
 from mlia.core.settings import ApplicationSettings, FilteringSettings, ThemeName
 from mlia.plugins.analysis import AnalysisPluginRegistry, AnalysisRunResult
 from mlia.plugins.plugins import load_analysis_plugins
+from mlia.utils.console import escape_control_characters
 from mlia.utils.logging import log_progress_action
 
 logger = logging.getLogger(__name__)
@@ -224,8 +229,6 @@ def _preview_execution(
     analysis_plugin_registry: AnalysisPluginRegistry | None,
 ) -> CheckResult:
     """Resolve and report a plan without creating output directories or runtimes."""
-    import json
-
     from mlia.api import _resolve_backends
     from mlia.core.common import AdviceCategory
     from mlia.runtime.session import (
@@ -274,10 +277,20 @@ def _preview_execution(
     if plugin_plans:
         plan["analysis_plugins"] = plugin_plans
     plan_report = json.dumps(plan, indent=2)
-    if console is not None:
-        console.print(plan_report, markup=False, highlight=False)
-    elif output_stream is not None:
-        output_stream.write(plan_report + "\n")
+    selected_console = console
+    if selected_console is None and output_stream is not None:
+        selected_console = Console(
+            file=output_stream,
+            no_color=not request.settings.color,
+            theme=_rich_theme(THEME_COLORS[request.settings.theme])
+            if request.settings.color
+            else NO_COLOR,
+        )
+    if selected_console is not None:
+        if request.json_output:
+            selected_console.print(Text(plan_report), soft_wrap=True)
+        else:
+            _print_plan(selected_console, plan)
     return CheckResult(
         None,
         None,
@@ -285,6 +298,69 @@ def _preview_execution(
         outcome="skipped",
         skip_reason="Plan preview",
     )
+
+
+def _print_plan(console: Console, plan: dict[str, Any]) -> None:
+    """Show selected stages in the same panel style as other CLI lists."""
+    border_style = console.get_style("tbl.border", default="")
+    header_style = console.get_style("tbl.header", default="bold")
+    title_style = console.get_style("tbl.title", default="bold")
+    heading_style = console.get_style("tbl.heading", default="bold")
+    name_style = console.get_style("tbl.name", default="")
+    table = Table(
+        box=None,
+        border_style=border_style,
+        header_style=header_style,
+        title_style=title_style,
+        show_lines=False,
+        expand=True,
+    )
+    table.width = min(76, console.size.width - 4)
+    profile = escape_control_characters(str(plan["profile"]))
+    table.title = Text(f"Profile: {profile}", style=heading_style)
+    table.title_justify = "left"
+    table.add_column("Stage", style=name_style)
+    table.add_column("Operation")
+    table.add_column("Runtime")
+    for stage in plan["stages"]:
+        table.add_row(
+            Text(escape_control_characters(str(stage["stage"]))),
+            Text(escape_control_characters(str(stage["operation"]))),
+            Text(escape_control_characters(str(stage["runtime"]))),
+        )
+    caption = Text()
+    checks = sorted(
+        {
+            escape_control_characters(str(stage["checks"]))
+            for stage in plan["stages"]
+            if stage.get("checks")
+        }
+    )
+    if checks:
+        caption.append("Checks: ", style=header_style)
+        caption.append(", ".join(checks) + "\n")
+    caption.append("--json for profile and runtime identities", style="dim")
+    table.caption = caption
+    table.caption_justify = "left"
+    console.print(
+        Panel.fit(
+            table,
+            width=min(80, console.size.width),
+            title=Text("Execution plan"),
+            title_align="left",
+            border_style=border_style,
+        )
+    )
+    if plugins := plan.get("analysis_plugins"):
+        console.print(
+            Panel.fit(
+                Text(json.dumps(plugins, indent=2)),
+                width=min(80, console.size.width),
+                title=Text("Analysis plugins"),
+                title_align="left",
+                border_style=border_style,
+            )
+        )
 
 
 def execute_check(
