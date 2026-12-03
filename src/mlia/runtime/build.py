@@ -173,7 +173,7 @@ def runtime_resource_files(
     A checkout builds the workers first. An extracted source distribution already
     contains their wheels and can be repackaged without vendor downloads or git.
     """
-    Version(release)
+    release = str(Version(release))
     resources = root / "src/mlia/resources/runtimes"
     if (root / "PKG-INFO").is_file():
         return _included_resources(resources, target_name, architecture)

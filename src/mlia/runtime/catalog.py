@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.version import Version
 
 from mlia.core.errors import ConfigurationError
 from mlia.utils.filesystem import get_mlia_resource_dirs
@@ -186,7 +187,7 @@ def _runtime_id(value: str, provider: str | None) -> str:
     ):
         raise ValueError("A version-derived runtime requires provider_package")
     try:
-        version = importlib.metadata.version(provider)
+        version = str(Version(importlib.metadata.version(provider)))
     except importlib.metadata.PackageNotFoundError as exc:
         raise ConfigurationError(
             f"The provider package '{provider}' is not installed. "

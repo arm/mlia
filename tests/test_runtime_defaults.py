@@ -343,15 +343,24 @@ def test_nonexistent_local_path_is_not_replaced_by_sibling_bundle(
         load_local_runtime(tmp_path / "public/missing.tar.gz")
 
 
+@pytest.mark.parametrize(
+    "provider_version,runtime_version",
+    [
+        ("0.4.0.dev3+abc.dirty", "0.4.0.dev3+abc.dirty"),
+        ("0.1.3.dev28+0115003", "0.1.3.dev28+115003"),
+    ],
+)
 def test_profile_runtime_uses_provider_wheel_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_version: str,
+    runtime_version: str,
 ) -> None:
     """Default bindings follow their own provider, including dev/local versions."""
 
     definition = runtime(tmp_path, "def run(request): return {}, []\n")
-    provider_version = "0.4.0.dev3+abc.dirty"
     data = definition.data.copy()
-    data["id"] = "test/tool/public@" + provider_version
+    data["id"] = "test/tool/public@" + runtime_version
     data["provider_package"] = "test-provider"
     definition.path.write_text(json.dumps(data))
     concrete = RuntimeDefinition.load(definition.path)
