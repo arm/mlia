@@ -12,7 +12,7 @@ jobs:
     if: >-
       ${{ github.event.action != 'edited' ||
       github.event.changes.base != null }}
-    uses: Arm-Debug/github-workflow-wizardry/.github/workflows/codex-pr-review.yaml@main
+    uses: Arm-Debug/github-workflow-wizardry/.github/workflows/codex-pr-review.yaml@999114fbd745a952b5d96203dd6441cc269247ca
     with:
       review_instructions: |
         Apply these repository boundary rules when reviewing changed code:
@@ -40,6 +40,3 @@ jobs:
           operation that has already announced the action.
         - Report only concrete, high-confidence violations introduced by the PR,
           and attach findings to changed lines as required by the main prompt.
-      vault_secret_path: kv/data/MLIA/CI
-      vault_secret_version: ${{ vars.VAULT_CI_SECRET_VERSION || '0' }}
-    secrets: inherit
