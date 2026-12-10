@@ -11,6 +11,10 @@ on:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
+      upload-source:
+        description: Upload scanned source files to Black Duck for side-by-side review.
+        type: boolean
+        default: true
       commit:
         description: Full commit SHA to release
         required: true
@@ -192,8 +196,9 @@ jobs:
       ${{ github.event.repository.private &&
       needs.resolve_source.outputs.is_release == 'true' }}
     needs: resolve_source
-    uses: Arm-Debug/github-workflow-wizardry/.github/workflows/blackduck-full-scan.yml@24b734441123e62c1bb8fe180bf17efc0dec1d31
+    uses: Arm-Debug/github-workflow-wizardry/.github/workflows/blackduck-full-scan.yml@9782d5a19c7c2f41532f4872426e56b1a3d61d06
     with:
+      upload-source: ${{ github.event_name != 'workflow_dispatch' || inputs.upload-source }}
       project-version: ${{ needs.resolve_source.outputs.tag }}
       source-ref: ${{ needs.resolve_source.outputs.commit }}
     secrets:
