@@ -114,7 +114,7 @@ def _target_supports_torch_module(target: str) -> bool:
     return target_info.supports_torch_module
 
 
-def _torch_module_backend_config(target_profile: str) -> tuple[str | None, str]:
+def _torch_module_backend_config(target_profile: str) -> tuple[str | None, str | None]:
     target = get_target(target_profile)
     target_info = target_registry.items.get(target)
     if target_info is None:
@@ -169,7 +169,7 @@ def _module_backend_options(
         and transform_options.get("enable_quantization") is False
     ):
         backend_name, option_key = _torch_module_backend_config(target_profile)
-        if backend_name:
+        if backend_name and option_key:
             options.setdefault(backend_name, {})[option_key] = False
     return options
 
@@ -256,6 +256,8 @@ def _resolve_model_for_run(
     module_input: nn.Module | None,
     transform_options: dict[str, Any] | None,
     output_dir: Path | None,
+    target_profile: str,
+    backend_options: dict[str, dict[str, Any]],
 ) -> str | None:
     if module_input is None:
         if model is None:
@@ -267,6 +269,14 @@ def _resolve_model_for_run(
         raise InternalError(
             "Output directory is required to export torch.nn.Module inputs."
         )
+
+    exporter = target_registry.items[get_target(target_profile)].model_exporter
+    if exporter is not None:
+        path, overrides = exporter(module_input, output_dir, transform_options or {})
+        for backend, values in overrides.items():
+            backend_options.setdefault(backend, {}).update(values)
+        return os.fspath(path)
+
     req = TransformRequest(
         model=module_input,
         output_dir=output_dir,
@@ -511,6 +521,8 @@ def _run_advisor_with_context(
         inputs.module_input,
         inputs.transform_options,
         local_context.output_dir,
+        inputs.target_profile,
+        backend_options=inputs.backend_options,
     )
 
     selected_backends = _resolve_backends(
@@ -1081,9 +1093,11 @@ def get_advice(
         module, options = _validate_module_input(
             model, example_inputs, enable_quantization, target_profile
         )
-        model = _resolve_model_for_run(model, module, options, context.output_dir)
         backend_options = _module_backend_options(
             target_profile, backend_options, options
+        )
+        model = _resolve_model_for_run(
+            model, module, options, context.output_dir, target_profile, backend_options
         )
 
     from mlia.runtime.session import validate_target_profile

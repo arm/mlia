@@ -1041,7 +1041,7 @@ def test_validate_module_input_rejects_unsupported_target(
 def test_resolve_model_for_run_rejects_non_path_without_module() -> None:
     """Internal path resolution requires a path-like model when no module exists."""
     with pytest.raises(InternalError, match="Expected model path"):
-        _resolve_model_for_run(cast(Any, object()), None, None, None)
+        _resolve_model_for_run(cast(Any, object()), None, None, None, "profile", {})
 
 
 def test_resolve_model_for_run_requires_output_dir_for_module() -> None:
@@ -1052,6 +1052,8 @@ def test_resolve_model_for_run_requires_output_dir_for_module() -> None:
             cast(Any, object()),
             {"example_inputs": (), "enable_quantization": False},
             None,
+            "profile",
+            {},
         )
 
 
@@ -1068,6 +1070,12 @@ def test_resolve_model_for_run_exports_module(
         return output_dir / "model.pt2"
 
     monkeypatch.setattr("mlia.api.transform_model", fake_transform_model)
+    monkeypatch.setattr("mlia.api.get_target", lambda _profile: "test-target")
+    monkeypatch.setitem(
+        target_registry.items,
+        "test-target",
+        TargetInfo([], [], MagicMock(), MagicMock()),
+    )
 
     assert _resolve_model_for_run(
         module,
@@ -1077,6 +1085,8 @@ def test_resolve_model_for_run_exports_module(
             "enable_quantization": False,
         },
         tmp_path,
+        "profile",
+        {},
     ) == str(tmp_path / "model.pt2")
     assert captured["request"] == TransformRequest(
         model=module,
@@ -1087,6 +1097,31 @@ def test_resolve_model_for_run_exports_module(
             "enable_quantization": False,
         },
     )
+
+
+def test_resolve_model_for_run_calls_target_exporter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Use the target exporter's model path and merge its backend overrides."""
+    module = MagicMock()
+    options = {"example_inputs": ()}
+    exported = tmp_path / "custom.model"
+    exporter = MagicMock(return_value=(exported, {"backend": {"quantize": False}}))
+    monkeypatch.setattr("mlia.api.get_target", lambda _profile: "test-target")
+    monkeypatch.setitem(
+        target_registry.items,
+        "test-target",
+        TargetInfo([], [], MagicMock(), MagicMock(), model_exporter=exporter),
+    )
+    backend_options = {"backend": {"quantize": True, "verbose": True}}
+
+    result = _resolve_model_for_run(
+        module, module, options, tmp_path, "profile", backend_options
+    )
+
+    exporter.assert_called_once_with(module, tmp_path, options)
+    assert result == str(exported)
+    assert backend_options == {"backend": {"quantize": False, "verbose": True}}
 
 
 def test_normalize_validation_mode_rejects_invalid_values() -> None:
@@ -1985,7 +2020,9 @@ def test_run_advisor_selects_backends_after_live_export(
     model = MagicMock()
     exported = str(tmp_path / "model.pt2")
     monkeypatch.setattr("mlia.api._validate_module_input", lambda *_: (model, {}))
-    monkeypatch.setattr("mlia.api._resolve_model_for_run", lambda *_: exported)
+    monkeypatch.setattr(
+        "mlia.api._resolve_model_for_run", MagicMock(return_value=exported)
+    )
 
     def choose(_profile: object, requested: object, **kwargs: object) -> list[str]:
         assert kwargs["model"] == exported

@@ -200,7 +200,7 @@ class TargetInfo:
     target_profile_cls: type[TargetProfile]
     supports_torch_module: bool = False
     torch_module_backend: str | None = None
-    torch_module_quantization_option: str = "enable_quantization"
+    torch_module_quantization_option: str | None = "enable_quantization"
 
     default_backend_resolver: Callable[[], list[str]] | None = None
 
@@ -209,6 +209,14 @@ class TargetInfo:
             [ExecutionProfile, str | Path | None, set[AdviceCategory], TargetProfile],
             None,
         ]
+        | None
+    ) = None
+
+    # (model: object, output_dir: Path, options: dict)
+    # ->
+    # (model_path: Path, backend_overrides: dict)
+    model_exporter: (
+        Callable[[object, Path, dict[str, Any]], tuple[Path, dict[str, dict[str, Any]]]]
         | None
     ) = None
 
