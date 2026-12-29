@@ -283,6 +283,8 @@ def _build_runtime(
         "wheels": [{"source": item.name, "sha256": digest(item)} for item in wheels],
         "operations": runtime["operations"],
     }
+    if "in_process" in runtime:
+        data["in_process"] = runtime["in_process"]
     if runtime.get("label"):
         data["label"] = runtime["label"]
     if "components" in runtime:

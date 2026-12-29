@@ -19,6 +19,7 @@ from mlia.core.common import AdviceCategory
 from mlia.core.errors import ConfigurationError
 from mlia.runtime.catalog import (
     ExecutionProfile,
+    LiveInput,
     RuntimeDefinition,
     load_catalog,
     load_catalog_variants,
@@ -107,7 +108,7 @@ def test_check_keeps_profile_and_runtime_selection_until_next_call(
 
     def validate(
         profile: ExecutionProfile,
-        model: str | Path | None,
+        model: str | Path | LiveInput | None,
         categories: set[AdviceCategory],
         config: TargetProfile,
     ) -> None:
@@ -191,6 +192,12 @@ def test_backend_alias_installs_lists_and_removes_default(
     default_profile(tmp_path, definition)
     assert select_profile(None, ["managed-tool"], "MODEL.VGF") is not None
     if source == "automatic":
+        with pytest.raises(ConfigurationError, match="does not support"):
+            install_backends(["managed-tool"], in_process=True)
+        with pytest.raises(ConfigurationError, match="--force or --path"):
+            install_backends(["managed-tool"], in_process=True, force=True)
+        with pytest.raises(ConfigurationError, match="--force or --path"):
+            install_backends(["managed-tool"], in_process=True, path=tmp_path)
         ensure_backends_installed(["managed-tool"], accept_eula=False)
     else:
         local = definition.path.parent if source == "local" else None

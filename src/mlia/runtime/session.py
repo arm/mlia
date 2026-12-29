@@ -26,8 +26,10 @@ from mlia.core.common import AdviceCategory
 from mlia.core.errors import ConfigurationError
 from mlia.runtime.catalog import (
     ExecutionProfile,
+    LiveInput,
     RuntimeDefinition,
     catalog_profiles,
+    input_format,
     load_profile,
     selected_backends,
 )
@@ -47,6 +49,8 @@ class RuntimeSession:
     profile: ExecutionProfile
     manager: RuntimeManager
     output_dir: Path
+    local: set[str] = field(default_factory=set, init=False)
+    live_input: LiveInput | None = field(default=None, repr=False, kw_only=True)
     calls: list[dict[str, Any]] = field(default_factory=list)
     frontend_packages: dict[str, str] = field(
         default_factory=lambda: {
@@ -61,8 +65,19 @@ class RuntimeSession:
         self, *, accept_eula: bool | None, prompt: Callable[[str], str] | None = None
     ) -> Iterator[RuntimeSession]:
         """Install selected backends and make this session available to callers."""
+        from mlia.runtime import in_process
+
+        definitions = [definition for _, definition in self.profile.stages.values()]
+        self.local = {d.identity for d in definitions if in_process.ready(d)}
+        managed = [d for d in definitions if d.identity not in self.local]
+        if self.live_input is not None and managed:
+            raise ConfigurationError(
+                "Live input requires explicit in-process installation. Run "
+                f"mlia backend install {managed[0].name} --in-process "
+                "or mlia.install_backends(..., in_process=True)."
+            )
         provision_runtimes(
-            [definition for _, definition in self.profile.stages.values()],
+            managed,
             manager=self.manager,
             accept_eula=accept_eula,
             prompt=prompt,
@@ -88,9 +103,13 @@ class RuntimeSession:
                 }
             label = operation_label(definition, operation)
             log_progress_action(logger, "Running %s...", label)
-            result = self.manager.execute(
-                definition, operation, effective, self.output_dir / "runtime-jobs"
-            )
+            jobs = self.output_dir / "runtime-jobs"
+            if definition.identity in self.local:
+                result = self.manager.execute_in_process(
+                    definition, operation, effective, jobs, live_input=self.live_input
+                )
+            else:
+                result = self.manager.execute(definition, operation, effective, jobs)
             self.calls.append(
                 {
                     "operation": operation,
@@ -116,6 +135,8 @@ class RuntimeSession:
         plan = self.profile.describe()
         for stage in plan["stages"]:
             stage["checks"] = "runtime ready"
+            if stage["identity"] in self.local:
+                stage["mode"] = "in-process"
         temporary.write_text(
             json.dumps(
                 {
@@ -140,7 +161,7 @@ def current_session() -> RuntimeSession | None:
 
 
 def invoke(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Invoke an operation only through its selected isolated runtime."""
+    """Invoke an operation through the selected runtime binding."""
     session = current_session()
     if session is None:
         raise ConfigurationError(
@@ -151,7 +172,9 @@ def invoke(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def select_profile(
-    selection: str | Path | None, backends: list[str], model: str | Path | None
+    selection: str | Path | None,
+    backends: list[str],
+    model: str | Path | LiveInput | None,
 ) -> ExecutionProfile | None:
     """Find an explicit profile or one unambiguous applicable default."""
     selection = selection or os.environ.get("MLIA_EXECUTION_PROFILE")
@@ -167,21 +190,21 @@ def select_profile(
             f"but selected {backends}"
         )
     inputs = profile.data.get("inputs")
-    if (
-        inputs
-        and model is not None
-        and Path(model).suffix.lower().lstrip(".") not in inputs
-    ):
+    if inputs and model is not None and input_format(model) not in inputs:
+        representation = (
+            model.format if isinstance(model, LiveInput) else Path(model).suffix
+        )
         raise ConfigurationError(
-            f"Execution profile does not accept model "
-            f"representation {Path(model).suffix}"
+            f"Execution profile does not accept model representation {representation}"
         )
     return profile
 
 
-def _default_profile_path(backends: list[str], model: str | Path | None) -> Path | None:
+def _default_profile_path(
+    backends: list[str], model: str | Path | LiveInput | None
+) -> Path | None:
     """Find one matching default, allowing no profile only for unmanaged backends."""
-    suffix = Path(model).suffix.lower().lstrip(".") if model is not None else ""
+    suffix = input_format(model) if model is not None else ""
     candidates = [
         path
         for path, data in catalog_profiles()
@@ -216,13 +239,16 @@ def execution_session(
     output_dir: Path,
     *,
     accept_eula: bool | None,
+    live_input: LiveInput | None = None,
     prompt: Callable[[str], str] | None = None,
 ) -> Iterator[RuntimeSession | None]:
     """Provision selected runtimes before execution and scope their bindings."""
     if profile is None:
         yield None
         return
-    session = RuntimeSession(profile, RuntimeManager(), output_dir)
+    session = RuntimeSession(
+        profile, RuntimeManager(), output_dir, live_input=live_input
+    )
     with session.activate(accept_eula=accept_eula, prompt=prompt):
         yield session
 
@@ -230,7 +256,7 @@ def execution_session(
 def validate_target_profile(
     profile: ExecutionProfile | None,
     target_config: TargetProfile,
-    model: str | Path | None,
+    model: str | Path | LiveInput | None,
     categories: set[AdviceCategory],
 ) -> None:
     """Delegate representation and result-contract checks to the consuming target."""
@@ -259,7 +285,8 @@ def profile_backends(
     if not backends and selection:
         selected = selected_backends(
             load_profile(
-                selection, model=model if isinstance(model, (str, Path)) else None
+                selection,
+                model=model if isinstance(model, (str, Path, LiveInput)) else None,
             ).data
         )
         if selected:
@@ -293,6 +320,34 @@ def provision_runtimes(
         {definition.identity: definition for definition in definitions}.values()
     )
     missing = [d for d in definitions if force or not manager.ready(d)]
+    accepted = _authorize(missing, accept_eula, prompt)
+    for definition in definitions:
+        manager.install(definition, accept_eula=accepted, force=force)
+        if definition in missing:
+            log_progress_action(logger, "Ready: %s.", runtime_label(definition))
+
+
+def install_in_process(
+    definitions: list[RuntimeDefinition],
+    consent: bool | None,
+    confirm_package_changes: Callable[[dict[str, tuple[str, str]]], bool] | None = None,
+) -> None:
+    """Explicit installer. Analysis never calls this path."""
+    from mlia.runtime import in_process
+
+    for definition in definitions:
+        in_process.check_support(definition)
+    missing = [d for d in definitions if not in_process.ready(d)]
+    if missing:
+        _authorize(missing, consent, None)
+        in_process.install(missing, confirm_package_changes)
+
+
+def _authorize(
+    missing: list[RuntimeDefinition],
+    accept_eula: bool | None,
+    prompt: Callable[[str], str] | None,
+) -> bool:
     licences = [d for d in missing if d.data.get("license")]
     accepted = bool(accept_eula)
     if licences and accept_eula is False:
@@ -309,10 +364,7 @@ def provision_runtimes(
         for definition in licences:
             _accept_runtime_license(definition, prompt)
         accepted = True
-    for definition in definitions:
-        manager.install(definition, accept_eula=accepted, force=force)
-        if definition in missing:
-            log_progress_action(logger, "Ready: %s.", runtime_label(definition))
+    return accepted
 
 
 def _accept_runtime_license(

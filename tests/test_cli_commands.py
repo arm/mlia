@@ -25,6 +25,7 @@ def test_backend_command_action_uninstall(monkeypatch: pytest.MonkeyPatch) -> No
     uninstall_backends.assert_called_once_with(["backend_name"])
 
 
+@pytest.mark.parametrize("in_process", [False, True])
 @pytest.mark.parametrize(
     "accept_eula, noninteractive, force, backend_name, expected_accept_eula",
     [
@@ -41,6 +42,7 @@ def test_backend_command_action_install(
     force: bool,
     backend_name: str,
     expected_accept_eula: bool,
+    in_process: bool,
 ) -> None:
     """Test `mlia backend install` command helper."""
     install_backends = MagicMock()
@@ -48,17 +50,30 @@ def test_backend_command_action_install(
     monkeypatch.setattr(mlia.api, "install_backends", install_backends)
     monkeypatch.setattr(cli_commands, "setup_logging", MagicMock())
 
+    path = None if in_process else tmp_path
+    force = force and not in_process
     cli_commands.backend_install(
         names=[backend_name],
-        path=tmp_path,
+        path=path,
+        in_process=in_process,
         accept_eula=accept_eula,
         noninteractive=noninteractive,
         force=force,
     )
 
+    confirm = install_backends.call_args.kwargs["confirm_package_changes"]
+    if in_process and not noninteractive:
+        prompt = MagicMock(return_value=False)
+        monkeypatch.setattr("typer.confirm", prompt)
+        assert confirm({"numpy": ("2.5.5", "2.1.3")}) is False
+        prompt.assert_called_once_with("Apply these changes?", default=False)
+    else:
+        assert confirm is None
     install_backends.assert_called_once_with(
+        confirm_package_changes=confirm,
         names=[backend_name],
-        path=tmp_path,
+        path=path,
+        in_process=in_process,
         accept_eula=expected_accept_eula,
         noninteractive=noninteractive,
         force=force,

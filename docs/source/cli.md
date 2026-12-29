@@ -237,8 +237,8 @@ When Reason is visible, empty or absent reasons display `-`. Long reasons wrap
 to the terminal width; full details remain in JSON. Placement alone does not
 imply a reason.
 
-AI Tile, Ethos-U and Neural Technology all use this representation. No target
-identifiers or target-specific reason attributes are needed by the renderer.
+The renderer uses the same representation across targets. It requires no
+target identifiers or target-specific reason attributes.
 Whole-model checks and checks without an entity reference are not assigned to
 individual operators. Entity `kind` remains available in both JSON and the
 terminal table; Reason is an additional column.

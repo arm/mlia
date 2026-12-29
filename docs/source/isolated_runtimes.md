@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Isolated backend runtimes
 
-MLIA installs backend tools and their Python dependencies in separate virtual
+By default, MLIA installs backend tools and their Python dependencies in separate virtual
 environments, called runtimes. This lets you use backends with incompatible
 dependencies without changing the Python environment where you installed MLIA.
 
@@ -169,6 +169,67 @@ uv pip list --python "$HOME/.mlia/runtimes/arm/nx/public@VERSION/x86_64/venv/bin
 If you receive additional backend catalog files with a delivery, set
 `MLIA_RUNTIME_CATALOG` to their directory before listing or selecting them.
 
+## Install in the active virtual environment
+
+Use a dedicated virtual environment when a backend needs access to objects
+in your Python process. The provider must support in-process execution and
+the active interpreter must match its Python version and platform.
+
+```bash
+mlia backend install vela --in-process
+```
+
+The Python API offers the same installation mode. This example asks for
+approval before changing any installed versions.
+
+```python
+import mlia
+
+
+def approve(changes):
+    for package, (old, new) in changes.items():
+        print(f"{package}: {old} -> {new}")
+    return input("Apply changes? [y/N] ").strip().lower() == "y"
+
+
+mlia.install_backends(["vela"], in_process=True, confirm_package_changes=approve)
+```
+
+MLIA checks the requirements declared by installed packages. The CLI asks
+before upgrading or downgrading them. With `--noninteractive` or without an
+API callback, required version changes stop installation. Licence acceptance
+is separate. MLIA refuses to replace packages already imported in the current
+process. Retry in a fresh Python process before importing those packages.
+Use isolated runtimes for incompatible dependencies.
+When a dependency changes, MLIA revalidates every affected in-process runtime
+before updating its installation record. If validation fails, MLIA restores
+the previous files and records and removes imports from the failed installation.
+
+Checks never install packages into the caller's environment. When a profile
+selects an exact runtime installed in-process, MLIA prefers that installation
+and records `"mode": "in-process"` in `execution-plan.json`. Other stages
+continue to use isolated runtimes. In-process operations share interpreter
+state and cannot be terminated independently of the application.
+
+Install in-process backends before starting concurrent workloads. Other
+threads must not import or modify affected packages during installation.
+An import during replacement can leave the caller using the previous version
+even after the new files are installed.
+
+MLIA uses a shared lock while running a backend and an exclusive lock when
+installing packages in the same environment. These locks coordinate MLIA
+operations only. Python imports and external package managers do not acquire
+them. Avoid changing dependencies during analysis.
+
+In-process adapter output goes to the job's `worker.log`. Standard streams
+are process-wide, so MLIA serializes captures within one Python process.
+Output from unrelated threads can also reach the job log during a call.
+
+`mlia backend uninstall` removes isolated installations only. You manage
+packages in your own virtual environment. Changing them outside MLIA can
+invalidate its installation record. Restore the recorded versions or use a
+fresh environment if MLIA reports a stale installation.
+
 ## Licence acceptance
 
 Interactive installation displays the full licence and asks for acceptance.
@@ -196,10 +257,10 @@ output = run_advisor(
 )
 ```
 
-Live `nn.Module` inputs are exported using Torch in your calling environment and
-`example_inputs`. The selected converter reads that exported file. If it cannot
-read the export, MLIA reports the incompatibility without replacing your selection.
-Torch is needed in the calling environment only when using live Torch objects.
+For a live `nn.Module`, provide `example_inputs` and install Torch in the caller's
+environment. Most targets export a temporary file for the selected converter.
+Targets that keep a live object in memory require an explicit in-process
+installation for every stage of that profile.
 
 ## Results and troubleshooting
 

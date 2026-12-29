@@ -12,12 +12,12 @@ import time
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Generator, Iterable, TextIO
+from typing import Any, Callable, Generator, Iterable, TextIO, cast
 
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TaskID, TextColumn, TimeElapsedColumn
 
-from mlia.utils.boundaries.logging import create_file_handler
+from mlia.utils.boundaries.logging import create_file_handler, flush_native_stream
 from mlia.utils.boundaries.temporary import temporary_text_stream
 from mlia.utils.console import remove_ascii_codes
 
@@ -201,26 +201,83 @@ def redirect_output(
         yield
 
 
+# File descriptors are process-wide. API capture can nest adapter capture.
+OUTPUT_CAPTURE_LOCK = threading.RLock()
+
+
+def _flush_standard_stream(fd: int) -> None:
+    """Drain the original Python and C buffers before switching destinations."""
+    if fd not in (1, 2):
+        return
+    stream = sys.__stdout__ if fd == 1 else sys.__stderr__
+    if stream is not None and not stream.closed:
+        stream.flush()
+    flush_native_stream(fd)
+
+
+@contextmanager
+def _redirect_fd(fd: int, destination: TextIO) -> Generator[None, None, None]:
+    """Restore the descriptor even when a provider raises."""
+    inheritable = os.get_inheritable(fd)
+    original = os.dup(fd)
+    try:
+        _flush_standard_stream(fd)
+        os.dup2(destination.fileno(), fd)
+        try:
+            yield
+        finally:
+            try:
+                _flush_standard_stream(fd)
+            finally:
+                os.dup2(original, fd, inheritable=inheritable)
+    finally:
+        os.close(original)
+
+
+class _WorkerStream:
+    """Forward writes from retained logging handlers after the job log closes."""
+
+    def __init__(self, target: TextIO) -> None:
+        self.target = target
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.target, name)
+
+
+@contextmanager
+def redirect_worker_output(stream: TextIO) -> Generator[None, None, None]:
+    """Send Python writes and inherited native stdout/stderr to one job log."""
+    with OUTPUT_CAPTURE_LOCK:
+        for output in (sys.stdout, sys.stderr):
+            if output is not None and not getattr(output, "closed", False):
+                output.flush()
+        # Handlers created by an adapter can retain sys.stdout or sys.stderr.
+        # Keep those references usable without modifying the caller's loggers.
+        stdout, stderr = _WorkerStream(stream), _WorkerStream(stream)
+        try:
+            with (
+                _redirect_fd(1, stream),
+                _redirect_fd(2, stream),
+                redirect_stdout(cast(TextIO, stdout)),
+                redirect_stderr(cast(TextIO, stderr)),
+            ):
+                yield
+        finally:
+            stdout.target, stderr.target = sys.stdout, sys.stderr
+
+
 @contextmanager
 def process_raw_output(
     consumer: Callable[[str], None], output: TextIO
 ) -> Generator[None, None, None]:
     """Process output on file descriptor level."""
-    with temporary_text_stream() as tmp:
-        old_output_fd: int | None = None
+    with OUTPUT_CAPTURE_LOCK, temporary_text_stream() as tmp:
         try:
-            output_fd = output.fileno()
-            old_output_fd = os.dup(output_fd)
-            os.dup2(tmp.fileno(), output_fd)
-
-            yield
+            with _redirect_fd(output.fileno(), tmp):
+                yield
         finally:
-            if old_output_fd is not None:
-                os.dup2(old_output_fd, output_fd)
-                os.close(old_output_fd)
-
             tmp.seek(0)
-            for line in tmp.readlines():
+            for line in tmp:
                 consumer(line)
 
 

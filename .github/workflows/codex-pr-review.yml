@@ -17,11 +17,14 @@ jobs:
       review_instructions: |
         Apply these repository boundary rules when reviewing changed code:
 
-        - Isolated runtime management and worker adapters are an approved boundary.
+        - Core runtime management in `src/mlia/runtime/**` and runtime adapters
+          are an approved boundary for both isolated and in-process execution.
           Core announces installation, execution, removal and local registration.
-          Provider calls into this boundary and work inside its worker do not need
-          redundant gateways or notices. Build hooks, CI and tests are outside
-          the runtime-boundary policy.
+          Installing into the caller's environment requires an explicit request
+          and separate approval for changes to installed package versions.
+          Provider calls into this boundary and adapter work covered by the
+          announced operation do not need redundant gateways or notices.
+          Build hooks, CI and tests are outside the runtime-boundary policy.
         - Other boundary actions must be implemented in `src/mlia/utils/boundaries/**`.
           Flag new or modified code elsewhere that directly performs, or adds an
           obvious wrapper or alias around, filesystem mutation, network access,

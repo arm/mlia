@@ -40,6 +40,29 @@ else:
 
 
 @dataclass(frozen=True)
+class LiveInput:
+    """Provider-owned object available only to the caller's interpreter."""
+
+    format: str
+    value: object = field(repr=False)
+    example_inputs: tuple[object, ...] | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        """Reserve None for sessions without live input."""
+        if self.value is None:
+            raise ValueError("Live input cannot be None.")
+
+
+def input_format(model: str | Path | LiveInput) -> str:
+    """Return the profile input key for a file or provider-owned object."""
+    return (
+        model.format
+        if isinstance(model, LiveInput)
+        else Path(model).suffix.lower().lstrip(".")
+    )
+
+
+@dataclass(frozen=True)
 class RuntimeDefinition:
     """A validated package selection and the files needed to install it."""
 
@@ -212,6 +235,8 @@ def _validate_runtime(data: dict[str, Any]) -> None:
         not isinstance(data["architecture"], str) or not data["architecture"]
     ):
         raise ValueError("Runtime architecture must be a nonempty string")
+    if not isinstance(data.get("in_process", False), bool):
+        raise ValueError("in_process must be a boolean")
     _validate_label(data.get("label"))
 
 
@@ -520,7 +545,7 @@ def load_profile(
     path: str | Path,
     catalog: dict[str, RuntimeDefinition] | None = None,
     *,
-    model: str | Path | None = None,
+    model: str | Path | LiveInput | None = None,
 ) -> ExecutionProfile:
     """Resolve profile bindings, selecting stages applicable to the model input."""
     candidate = Path(path).expanduser()
@@ -537,7 +562,7 @@ def load_profile(
         data = _read_profile(candidate, content)
         stages = {}
         operations = set()
-        suffix = Path(model).suffix.lower().lstrip(".") if model is not None else None
+        suffix = input_format(model) if model is not None else None
         for name, stage in data["stages"].items():
             if stage.get("inputs") and suffix not in stage["inputs"]:
                 continue

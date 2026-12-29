@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright 2026, Arm Limited and/or its affiliates.
 # SPDX-License-Identifier: Apache-2.0
-"""Install backend packages in separate virtual environments and run their jobs.
+"""Manage isolated backend installations and run selected backend operations.
 
 The manager reuses verified installations, restores them after failed rebuilds,
-and prevents removal during execution. Each job exchanges JSON and files with
-a worker subprocess; only matching results and files inside its job are accepted.
+and prevents removal during execution. Both local calls and worker
+processes must return matching results and files inside the job directory.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import signal
 import subprocess
 import sys
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from email import message_from_bytes
 from pathlib import Path
 from typing import Any, Iterator, cast
@@ -37,8 +37,12 @@ from packaging.utils import (
 from uv import find_uv_bin
 
 from mlia.core.errors import ConfigurationError
-from mlia.runtime.catalog import RuntimeDefinition, contained, digest
-from mlia.utils.logging import log_boundary_action, progress_heartbeat
+from mlia.runtime.catalog import LiveInput, RuntimeDefinition, contained, digest
+from mlia.utils.logging import (
+    log_boundary_action,
+    progress_heartbeat,
+    redirect_worker_output,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +216,11 @@ def _runtime_inventory(
     manager: RuntimeManager, definition: RuntimeDefinition
 ) -> dict[str, Any]:
     """Read the package and interpreter inventory saved during installation."""
+    from mlia.runtime import in_process
+
+    local = in_process.inventory(definition)
+    if local:
+        return local
     try:
         record = json.loads((manager.location(definition) / "ready.json").read_text())
         if not isinstance(record, dict):
@@ -453,7 +462,14 @@ class RuntimeManager:
         with self._lock(definition):
             location = self.location(definition)
             if not location.exists():
-                raise ConfigurationError(f"Runtime is not installed: {definition.name}")
+                message = f"Isolated runtime is not installed: {definition.name}"
+                if definition.data.get("in_process"):
+                    message += (
+                        "\nIf you installed this backend with --in-process, "
+                        "you are responsible for managing its packages in that "
+                        "virtual environment."
+                    )
+                raise ConfigurationError(message)
             record = location / "ready.json"
             if record.exists():
                 try:
@@ -632,6 +648,38 @@ class RuntimeManager:
         temporary.replace(destination / "ready.json")
         logger.info("Runtime %s is ready", definition.name)
 
+    def execute_in_process(
+        self,
+        definition: RuntimeDefinition,
+        operation: str,
+        payload: dict[str, Any],
+        output_dir: Path,
+        *,
+        handshake: bool = False,
+        live_input: LiveInput | None = None,
+    ) -> dict[str, Any]:
+        """Call the adapter in this interpreter, preserving response validation."""
+        from mlia.runtime import in_process
+
+        # Installation already holds the exclusive lock and announced the handshake.
+        with nullcontext() if handshake else in_process.execution(definition):
+            if not handshake:
+                log_boundary_action(
+                    logger,
+                    "Executing in-process runtime %s: %s",
+                    definition.name,
+                    operation,
+                )
+            return self._execute(
+                definition,
+                operation,
+                payload,
+                output_dir,
+                handshake=handshake,
+                direct=True,
+                live_input=live_input,
+            )
+
     def _execute(
         self,
         definition: RuntimeDefinition,
@@ -641,6 +689,8 @@ class RuntimeManager:
         *,
         timeout: float | None = None,
         handshake: bool = False,
+        direct: bool = False,
+        live_input: LiveInput | None = None,
     ) -> dict[str, Any]:
         if operation not in definition.data["operations"]:
             raise ConfigurationError(
@@ -650,7 +700,7 @@ class RuntimeManager:
         job_id = uuid4().hex
         job = output_dir.resolve() / job_id
         job.mkdir(parents=True)
-        runtime_dir = self.location(definition)
+        runtime_dir = Path(sys.prefix) if direct else self.location(definition)
         request = {
             "protocol": 1,
             "job_id": job_id,
@@ -669,6 +719,23 @@ class RuntimeManager:
             job / "worker.log",
         )
         request_path.write_text(json.dumps(request, allow_nan=False))
+        if direct:
+            from mlia.runtime.worker import invoke_adapter
+
+            local = json.loads(request_path.read_text())
+            if live_input is not None:
+                local["live_input"] = live_input.value
+                local["example_inputs"] = live_input.example_inputs
+            with (
+                log.open("w", encoding="utf-8", buffering=1) as stream,
+                redirect_worker_output(stream),
+            ):
+                result = invoke_adapter(local)
+            try:
+                result_path.write_text(json.dumps(result, allow_nan=False))
+            except (ValueError, TypeError) as exc:
+                raise ConfigurationError(f"Invalid runtime result: {exc}") from exc
+            return self._read_result(definition, request, job, 0)
         env = _environment()
         env["PATH"] = str(runtime_dir / "venv/bin") + os.pathsep + env.get("PATH", "")
         env["MLIA_RUNTIME_WORKER"] = "1"

@@ -32,9 +32,10 @@ print(result["schema_version"])
 print(result["results"])
 ```
 
-For a `torch.nn.Module`, provide the module and its example inputs. MLIA exports
-a temporary PT2 artifact for analysis. Quantization is available only for this
-module-input path.
+For a `torch.nn.Module`, provide the module and its example inputs. The target
+determines whether MLIA exports a temporary PT2 file or passes the live model
+directly to the backend. For live execution, [install the backend in process](isolated_runtimes.md#install-in-the-active-virtual-environment)
+before analysis. For live inputs, quantize the model before calling MLIA.
 
 ## Profiling-data analysis
 

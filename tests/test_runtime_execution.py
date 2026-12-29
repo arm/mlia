@@ -855,11 +855,23 @@ def run(request):
         manager.execute(definition, "echo", {}, tmp_path / "jobs")
 
 
-def test_removing_uninstalled_runtime_reports_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize("in_process", [False, True])
+def test_removing_uninstalled_runtime_reports_error(
+    tmp_path: Path, in_process: bool
+) -> None:
     """An uninstall request must report when there is nothing to remove."""
     definition = runtime(tmp_path, "def run(request): return {}, []\n")
-    with pytest.raises(ConfigurationError, match="not installed"):
+    if in_process:
+        definition.data["in_process"] = True
+        definition.path.write_text(json.dumps(definition.data))
+        definition = RuntimeDefinition.load(definition.path)
+    with pytest.raises(ConfigurationError, match="not installed") as error:
         RuntimeManager(tmp_path / "installed").remove(definition)
+    message = str(error.value)
+    assert definition.name in message
+    assert ("--in-process" in message) == in_process
+    if in_process:
+        assert "managing its packages" in message
 
 
 @pytest.mark.parametrize("wheels", [{}, ""])

@@ -993,9 +993,23 @@ def backend_install(
         "--force",
         help="Reinstall if already installed",
     ),
+    in_process: Annotated[
+        bool,
+        typer.Option(
+            "--in-process",
+            help="Install locally and prompt before changing package versions.",
+        ),
+    ] = False,
     debug: bool = debug_option(),
 ) -> None:
     """Install backend packages."""
+
+    def confirm_changes(changes: dict[str, tuple[str, str]]) -> bool:
+        typer.echo("Proposed changes to the active virtual environment")
+        for name, (old, new) in changes.items():
+            typer.echo(f"  {name}: {old} -> {new}")
+        return typer.confirm("Apply these changes?", default=False)
+
     _setup_command_logging(debug)
     try:
         importlib.import_module("mlia.api").install_backends(
@@ -1004,6 +1018,10 @@ def backend_install(
             accept_eula=accept_eula,
             noninteractive=noninteractive,
             force=force,
+            in_process=in_process,
+            confirm_package_changes=confirm_changes
+            if in_process and not noninteractive
+            else None,
         )
     except ConfigurationError as err:
         typer.echo(f"Error: {err}", err=True)

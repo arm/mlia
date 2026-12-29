@@ -505,6 +505,7 @@ def get_available_backends() -> list[str]:
     """Return list of the available backends."""
     ensure_backend_plugins_loaded()
     manager = get_installation_manager()
+    from mlia.runtime import in_process
     from mlia.runtime.catalog import default_backend_runtime
     from mlia.runtime.manager import RuntimeManager
 
@@ -517,7 +518,7 @@ def get_available_backends() -> list[str]:
                 definition = default_backend_runtime(backend, config.runtime_operation)
             except ConfigurationError:
                 continue  # An absent provider catalog is not an installed backend.
-            available = runtimes.ready(definition)
+            available = in_process.ready(definition) or runtimes.ready(definition)
         else:
             available = config.type == BackendType.BUILTIN or manager.backend_installed(
                 backend
@@ -547,6 +548,7 @@ def ensure_backends_installed(
     if not backend_names:
         return
 
+    from mlia.runtime import in_process
     from mlia.runtime.catalog import RuntimeDefinition, default_backend_runtime
     from mlia.runtime.session import provision_runtimes
 
@@ -572,7 +574,8 @@ def ensure_backends_installed(
                 definition = default_backend_runtime(
                     backend_name, cfg.runtime_operation
                 )
-                runtimes[definition.identity] = definition
+                if not in_process.ready(definition):
+                    runtimes[definition.identity] = definition
                 return
             if cfg.type == BackendType.BUILTIN:
                 return

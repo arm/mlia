@@ -41,7 +41,7 @@ from mlia.core.logging import close_configured_handlers, setup_logging
 from mlia.core.output_persistence import persist_standardized_output
 from mlia.core.output_validation import collect_validation_errors
 from mlia.core.settings import ApplicationSettings
-from mlia.runtime.catalog import catalog_snapshot, load_catalog
+from mlia.runtime.catalog import LiveInput, catalog_snapshot, load_catalog
 from mlia.runtime.manager import (
     RuntimeManager,
     runtime_dependencies,
@@ -111,7 +111,7 @@ def _target_supports_torch_module(target: str) -> bool:
     target_info = target_registry.items.get(target)
     if target_info is None:
         return False
-    return target_info.supports_torch_module
+    return target_info.supports_torch_module or target_info.accepts_live_module
 
 
 def _torch_module_backend_config(target_profile: str) -> tuple[str | None, str]:
@@ -211,7 +211,7 @@ def _validate_module_input(
     example_inputs: tuple[Any, ...] | None,
     enable_quantization: bool,
     target_profile: str,
-) -> tuple[nn.Module | None, dict[str, Any] | None]:
+) -> tuple[nn.Module | LiveInput | None, dict[str, Any] | None]:
     if model is None:
         if enable_quantization:
             raise ConfigurationError(
@@ -245,6 +245,11 @@ def _validate_module_input(
             f"torch.nn.Module inputs are not supported for target '{target}'.",
         )
 
+    if target_registry.items[target].accepts_live_module:
+        if enable_quantization:
+            raise ConfigurationError("Quantize the model before live analysis.")
+        return LiveInput("module", module, example_inputs), None
+
     return module, {
         "example_inputs": example_inputs,
         "enable_quantization": enable_quantization,
@@ -253,10 +258,12 @@ def _validate_module_input(
 
 def _resolve_model_for_run(
     model: Path | nn.Module | None,
-    module_input: nn.Module | None,
+    module_input: nn.Module | LiveInput | None,
     transform_options: dict[str, Any] | None,
     output_dir: Path | None,
-) -> str | None:
+) -> str | LiveInput | None:
+    if isinstance(module_input, LiveInput):
+        return module_input
     if module_input is None:
         if model is None:
             return None
@@ -341,7 +348,7 @@ def run_advisor(
             input. Usage and supported formats are defined by the target/backend.
         backends: Optional list of backend names. Defaults to CLI behavior.
         example_inputs: Required for torch.nn.Module inputs.
-        enable_quantization: Only valid for torch.nn.Module inputs.
+        enable_quantization: Only valid for modules converted to PT2.
         write_output_files: Whether to write the canonical output and keep generated
             artifacts on disk.
         output_dir: Output directory when write_output_files is true.
@@ -467,7 +474,7 @@ class _RunAdvisorInputs:
     advice_category_enum: set[AdviceCategory]
     model: Path | nn.Module | None
     profiling_data: list[Path] | None
-    module_input: nn.Module | None
+    module_input: nn.Module | LiveInput | None
     transform_options: dict[str, Any] | None
     logs_dir: str | Path | None
     verbose: bool
@@ -609,13 +616,13 @@ def _strip_cli_arguments(output: dict[str, object]) -> None:
 
 
 def _override_model_name_for_module(
-    output: dict[str, object], module_input: nn.Module
+    output: dict[str, object], module_input: nn.Module | LiveInput
 ) -> None:
     model = output.get("model")
     if not isinstance(model, dict):
         return
-    module_name = module_input.__class__.__name__ or "torch.nn.Module"
-    model["name"] = module_name
+    module = module_input.value if isinstance(module_input, LiveInput) else module_input
+    model["name"] = type(module).__name__ or "torch.nn.Module"
 
 
 def _resolve_logs_dir(logs_dir: str | Path | None) -> Path | None:
@@ -786,6 +793,9 @@ def install_backends(
     accept_eula: bool = False,
     noninteractive: bool = False,
     force: bool = False,
+    *,
+    in_process: bool = False,
+    confirm_package_changes: Callable[[dict[str, tuple[str, str]]], bool] | None = None,
 ) -> None:
     """Install backend packages.
 
@@ -796,9 +806,19 @@ def install_backends(
         accept_eula: Whether to accept contained EULAs.
         noninteractive: Whether to run installer prompts non-interactively.
         force: Whether to reinstall when the backend is already installed.
+        in_process: Install compatible dependencies into this virtual environment.
+            Install before starting concurrent workloads. Other threads must
+            not import or modify affected packages during installation.
+        confirm_package_changes: Approve a mapping of package names to (installed,
+            proposed) versions. Without a callback, version changes are refused.
+            Install before importing packages that need to change.
     """
     from mlia.runtime.session import provision_runtimes
 
+    if in_process and (force or path is not None):
+        raise ConfigurationError(
+            "In-process installation cannot use --force or --path."
+        )
     if path is not None and len(names) != 1:
         raise ConfigurationError("Exactly one backend name is required with --path.")
     consent = accept_eula if accept_eula or noninteractive else None
@@ -813,6 +833,13 @@ def install_backends(
         return
 
     runtimes, legacy = _selected_installation_runtimes(names)
+    if in_process:
+        from mlia.runtime.session import install_in_process
+
+        if legacy or not runtimes:
+            raise ConfigurationError(f"No in-process runtime for {legacy or names}")
+        install_in_process(runtimes, consent, confirm_package_changes)
+        return
     if runtimes:
         provision_runtimes(
             runtimes,
@@ -878,6 +905,8 @@ def list_backends() -> list[BackendInfo]:
         A list of backend entries with install status information.
     """
     manager = get_installation_manager(noninteractive=True)
+    from mlia.runtime import in_process
+
     backends: list[BackendInfo] = []
 
     for backend, config in backend_registry.items.items():
@@ -893,7 +922,9 @@ def list_backends() -> list[BackendInfo]:
             except ConfigurationError:
                 installed, could_be_installed = False, False
             else:
-                installed = RuntimeManager().ready(definition)
+                installed = in_process.ready(definition) or RuntimeManager().ready(
+                    definition
+                )
                 could_be_installed = RuntimeManager.supports(definition)
         elif config.type == BackendType.BUILTIN:
             installed = True
@@ -1002,7 +1033,7 @@ def supported_backends(target_profile: str | Path) -> list[str]:
 @catalog_snapshot()
 def get_advice(
     target_profile: str,
-    model: str | Path | nn.Module | None,
+    model: str | Path | nn.Module | LiveInput | None,
     category: set[str],
     optimization_profile: str | None = None,
     optimization_targets: list[dict[str, Any]] | None = None,
@@ -1077,7 +1108,7 @@ def get_advice(
     if context is None:
         context = ExecutionContext(advice_category=advice_category)
 
-    if model is not None and not isinstance(model, (str, Path)):
+    if model is not None and not isinstance(model, (str, Path, LiveInput)):
         module, options = _validate_module_input(
             model, example_inputs, enable_quantization, target_profile
         )
@@ -1102,8 +1133,14 @@ def get_advice(
             model,
             advice_category,
         )
+    if isinstance(model, LiveInput) and execution is None:
+        raise ConfigurationError("Live input requires an execution profile.")
     with execution_session(
-        execution, context.output_dir, accept_eula=accept_eula, prompt=prompt
+        execution,
+        context.output_dir,
+        accept_eula=accept_eula,
+        prompt=prompt,
+        live_input=model if isinstance(model, LiveInput) else None,
     ):
         # The profile provisions its selected runtimes; hybrid paths may also
         # contain backends that still use their own installer.
@@ -1119,7 +1156,7 @@ def get_advice(
         advisor = get_advisor(
             context,
             target_profile,
-            model,
+            model.value if isinstance(model, LiveInput) else model,
             optimization_targets=optimization_targets,
             optimization_profile=optimization_profile,
             backends=validated_backends,
@@ -1137,7 +1174,7 @@ def get_advice(
 def get_advisor(
     context: ExecutionContext,
     target_profile: str | Path,
-    model: str | Path | nn.Module | None,
+    model: object,
     **extra_args: Any,
 ) -> InferenceAdvisor:
     """Find appropriate advisor for the target."""
@@ -1161,8 +1198,11 @@ def list_runtimes() -> list[dict[str, Any]]:
     """List supplied runtime identities, operations and installation status."""
     manager = RuntimeManager()
     result = []
+    from mlia.runtime import in_process
+
     for item in load_catalog().values():
-        installed = manager.ready(item)
+        local = in_process.ready(item)
+        installed = local or manager.ready(item)
         version = runtime_package_version(manager, item, installed)
         dependencies = runtime_dependencies(manager, item, installed)
         installed_versions = (
@@ -1202,6 +1242,8 @@ def list_runtimes() -> list[dict[str, Any]]:
             "version": version,
             "dependencies": sorted(dependencies, key=lambda entry: str(entry["name"])),
         }
+        if local:
+            record["mode"] = "in-process"
         if label := item.data.get("label"):
             record["label"] = label
         result.append(record)

@@ -42,6 +42,7 @@ only-include = ["worker.py"]
 path = "../package_hook.py"
 modules = ["mlia.helpers.entry"]
 [tool.mlia.runtime]
+in_process = true
 python = "3.11"
 id = "test/public"
 label = "Test runtime"
@@ -75,6 +76,7 @@ def test_build_and_sdist_rebuild(
         definition = RuntimeDefinition.load(manifest)
         definition.verify_sources()
         assert definition.data["package"] == "test-worker==1.0"
+        assert definition.data["in_process"] is True
         assert definition.data["label"] == "Test runtime"
         assert definition.data["components"] == [
             {

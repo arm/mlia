@@ -14,12 +14,22 @@ import os
 import sys
 import traceback
 from pathlib import Path
+from typing import Any
 
 
 def main() -> int:
     """Invoke a worker adapter and publish its completion envelope."""
     request_path, result_path = map(Path, sys.argv[1:])
     request = json.loads(request_path.read_text(encoding="utf-8"))
+    result = invoke_adapter(request)
+    temporary = result_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
+    os.replace(temporary, result_path)
+    return 0 if result["status"] == "success" else 1
+
+
+def invoke_adapter(request: dict[str, Any]) -> dict[str, Any]:
+    """Run the same provider operation in either execution mode."""
     result = {
         key: request[key]
         for key in ("protocol", "job_id", "runtime_id", "operation", "result_schema")
@@ -50,15 +60,12 @@ def main() -> int:
         else:
             payload, artifacts = adapter(request)
         result.update(status="success", payload=payload, artifacts=artifacts)
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         traceback.print_exc()
         result.update(
             status="error", error={"type": type(exc).__name__, "message": str(exc)}
         )
-    temporary = result_path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
-    os.replace(temporary, result_path)
-    return 0 if result["status"] == "success" else 1
+    return result
 
 
 if __name__ == "__main__":

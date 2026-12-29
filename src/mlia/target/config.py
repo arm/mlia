@@ -21,7 +21,7 @@ from mlia.utils.filesystem import (
 )
 
 if TYPE_CHECKING:
-    from mlia.runtime.catalog import ExecutionProfile
+    from mlia.runtime.catalog import ExecutionProfile, LiveInput
 
 if sys.version_info >= (3, 11):
     import tomllib  # pragma: no cover
@@ -206,11 +206,19 @@ class TargetInfo:
 
     runtime_validator: (
         Callable[
-            [ExecutionProfile, str | Path | None, set[AdviceCategory], TargetProfile],
+            [
+                ExecutionProfile,
+                str | Path | LiveInput | None,
+                set[AdviceCategory],
+                TargetProfile,
+            ],
             None,
         ]
         | None
     ) = None
+
+    # Consume the original module and examples in process, bypassing conversion.
+    accepts_live_module: bool = False
 
     def resolve_default_backends(self) -> list[str]:
         """Resolve environment-dependent defaults only for a consuming operation."""

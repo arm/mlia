@@ -3,12 +3,12 @@
 ## Purpose
 
 Define how MLIA selects, installs and executes versioned backend packages while
-keeping their dependencies separate from the frontend.
+keeping their dependencies separate from the frontend by default.
 
 ## Requirements
 
 ### Requirement: Isolated package installation
-Core SHALL install runtime packages and their dependencies in separate persistent
+Unless an exact in-process installation is selected, Core SHALL install runtime packages and their dependencies in separate persistent
 Linux environments, verify supplied wheel hashes, obtain the requested Python when
 needed, and mark installations ready only after validation. Core SHALL provide
 runtime support without an optional extra; migrated operations SHALL require it.
@@ -31,9 +31,9 @@ stages SHALL require provider plugins or provision runtimes for a check.
 - **AND** missing frontend providers are identified rather than installed automatically
 
 ### Requirement: Generic supervised transport
-Core SHALL exchange versioned JSON envelopes and files through subprocesses,
+For managed installations, Core SHALL exchange versioned JSON envelopes and files through subprocesses,
 validate job identity and artifact containment, and terminate subprocess groups
-on timeout or cancellation. Providers SHALL own operation payload/result semantics.
+on timeout or cancellation. In-process adapters SHALL retain job and artifact validation. Providers SHALL own operation payload/result semantics.
 
 #### Scenario: Invalid worker output
 - **WHEN** a worker fails or returns malformed, mismatched or invalid artifact references
